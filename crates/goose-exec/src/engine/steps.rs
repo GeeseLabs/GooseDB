@@ -17,6 +17,7 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
@@ -29,6 +30,7 @@ use super::ExchangeBatchStream;
 use super::ExecutionContext;
 use super::grouping::partial::DriverPartialAgg;
 use super::grouping::sink::AggregateSink;
+use super::pipeline::CrossJoinFanout;
 use super::pull::PhysicalPullSink;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
@@ -476,12 +478,24 @@ pub fn apply_steps_and_feed(
 }
 
 pub(super) fn apply_steps_and_feed_with_bytes(
+    batch: RowVector,
+    in_bytes: Option<u64>,
+    steps: &[StreamStep],
+    join_scratches: &mut [JoinProbeScratch],
+    sink: &mut DriverSink,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(), ExecError> {
+    apply_steps_and_feed_with_fanout(batch, in_bytes, steps, join_scratches, sink, ctx, None)
+}
+
+pub(super) fn apply_steps_and_feed_with_fanout(
     mut batch: RowVector,
     mut in_bytes: Option<u64>,
     steps: &[StreamStep],
     join_scratches: &mut [JoinProbeScratch],
     sink: &mut DriverSink,
     ctx: &ExecutionContext<'_>,
+    cross_fanout: Option<&CrossJoinFanout<'_, '_, '_>>,
 ) -> exn::Result<(), ExecError> {
     let track_flow_bytes = ctx.flow_sampling_active();
     let observe_steps = track_flow_bytes || goose_ir::timeline::is_active();
@@ -537,13 +551,14 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         b
                     });
                     goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed_with_bytes(
+                    apply_steps_and_feed_with_fanout(
                         out,
                         out_bytes,
                         &steps[idx + 1..],
                         &mut join_scratches[idx + 1..],
                         sink,
                         ctx,
+                        cross_fanout,
                     )
                 });
             }
@@ -556,13 +571,14 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         b
                     });
                     goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed_with_bytes(
+                    apply_steps_and_feed_with_fanout(
                         out,
                         out_bytes,
                         &steps[idx + 1..],
                         &mut join_scratches[idx + 1..],
                         sink,
                         ctx,
+                        cross_fanout,
                     )
                 });
             }
@@ -678,6 +694,13 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     output_projection: output_projection.as_ref(),
                     batch_size: *batch_size,
                 };
+                if let Some(fanout) = cross_fanout
+                    && (table.join_type == JoinType::Cross
+                        || (table.join_type == JoinType::Inner && probe_keys.is_empty()))
+                    && fanout.try_probe_cross(table, &batch, &spec, &steps[idx + 1..])?
+                {
+                    return Ok(());
+                }
                 return table.probe_with_scratch(&batch, &spec, &mut cur_slice[0], |chunk| {
                     ctx.check_cancelled()?;
                     let out_bytes = track_flow_bytes.then(|| {
@@ -686,13 +709,14 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                         b
                     });
                     goose_ir::timeline::output(|| (chunk.active_rows(), None));
-                    apply_steps_and_feed_with_bytes(
+                    apply_steps_and_feed_with_fanout(
                         chunk,
                         out_bytes,
                         &steps[idx + 1..],
                         rest_scratches,
                         sink,
                         ctx,
+                        cross_fanout,
                     )
                 });
             }
@@ -708,13 +732,14 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                             b
                         });
                         goose_ir::timeline::output(|| (out.active_rows(), None));
-                        apply_steps_and_feed_with_bytes(
+                        apply_steps_and_feed_with_fanout(
                             out,
                             out_bytes,
                             &steps[idx + 1..],
                             &mut join_scratches[idx + 1..],
                             sink,
                             ctx,
+                            cross_fanout,
                         )?;
                     }
                     Ok(())
@@ -763,13 +788,14 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     b
                 });
                 goose_ir::timeline::output(|| (batch.active_rows(), None));
-                return apply_steps_and_feed_with_bytes(
+                return apply_steps_and_feed_with_fanout(
                     batch,
                     out_bytes,
                     &steps[idx + 1..],
                     &mut join_scratches[idx + 1..],
                     sink,
                     ctx,
+                    cross_fanout,
                 );
             }
             StreamStep::ElidedJoinProject {

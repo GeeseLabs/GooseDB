@@ -29,6 +29,7 @@ use goose_vector::RowVector;
 use goose_vector::ScanMorsels;
 use goose_vector::TableSource;
 
+use super::CrossJoinFanout;
 use super::PipelineSinkKind;
 use super::ScanTopN;
 use super::scheduling::run_sink_driver_tasks_quanta;
@@ -237,7 +238,19 @@ pub(super) fn run_table_source<'a>(
         _ => None,
     };
     let retired = std::sync::atomic::AtomicU64::new(0);
-    let finish_scan = |sinks| {
+    let cross_fanout = CrossJoinFanout::maybe_new(
+        sink_kind,
+        steps,
+        ordered,
+        effective_drivers,
+        num_drivers,
+        source_metrics,
+        ctx,
+    );
+    let finish_scan = |mut sinks: Vec<DriverSink<'a>>| {
+        if let Some(fanout) = cross_fanout.as_ref() {
+            sinks.extend(fanout.take_sinks());
+        }
         if let Some(total) = early_stop_bytes {
             let done = retired.load(std::sync::atomic::Ordering::Relaxed);
             if let Some(pass) = &scan_pass {
@@ -434,8 +447,14 @@ pub(super) fn run_table_source<'a>(
                             ctx,
                         );
                     }
-                    crate::engine::steps::apply_steps_and_feed_with_bytes(
-                        batch, flow_bytes, steps, scratches, sink, ctx,
+                    crate::engine::steps::apply_steps_and_feed_with_fanout(
+                        batch,
+                        flow_bytes,
+                        steps,
+                        scratches,
+                        sink,
+                        ctx,
+                        cross_fanout.as_ref(),
                     )?;
                     Ok(())
                 })();
@@ -523,7 +542,8 @@ pub(super) fn run_table_source<'a>(
                         MorselStep::FinishedMorsel => continue,
                     }
                 },
-            );
+            )
+            .map(finish_scan);
         }
     };
 

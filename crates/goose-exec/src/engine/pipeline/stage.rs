@@ -21,6 +21,7 @@ use fastant::Instant;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
+use super::CrossJoinFanout;
 use super::PipelineSinkKind;
 use super::driver_source::DriverSourcePlan;
 use super::driver_source::emit_after_drivers;
@@ -43,6 +44,7 @@ use crate::engine::steps::PipelineResult;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::apply_steps_and_feed;
+use crate::engine::steps::apply_steps_and_feed_with_fanout;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
@@ -574,7 +576,16 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 vec![batches]
             };
             let drivers = if ordered { ranges.len() } else { count };
-            run_sink_driver_tasks_quanta(
+            let cross_fanout = CrossJoinFanout::maybe_new(
+                &sink_kind,
+                &steps,
+                ordered,
+                drivers,
+                num_drivers,
+                &source_metrics,
+                ctx,
+            );
+            let mut sinks = run_sink_driver_tasks_quanta(
                 &sink_kind,
                 drivers,
                 &steps,
@@ -609,16 +620,22 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                         source_metrics.add_rows_out(batch.active_rows() as u64);
                         source_metrics.add_batches_out(1);
                     }
-                    apply_steps_and_feed(
+                    apply_steps_and_feed_with_fanout(
                         batch,
+                        None,
                         &steps,
                         &mut state.scratches,
                         &mut state.sink,
                         ctx,
+                        cross_fanout.as_ref(),
                     )?;
                     Ok(true)
                 },
-            )?
+            )?;
+            if let Some(fanout) = cross_fanout {
+                sinks.extend(fanout.take_sinks());
+            }
+            sinks
         }
 
         DriverSourcePlan::ExchangeStream {

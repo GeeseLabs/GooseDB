@@ -116,6 +116,8 @@ fast_paths! {
     /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
     /// already ordered input batches or radix-sorted packed keys.
     WindowPrefixScan => "window-prefix-scan",
+    /// Keyless cross join under-parallelized by its source tiled across idle drivers.
+    JoinCrossFanout => "join-cross-fanout",
 }
 
 const FAST_PATH_COUNT: usize = FastPath::ALL.len();

@@ -94,6 +94,7 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | `join-scalar-constant` | `crates/goose-exec/src/engine.rs:760`<br>`crates/goose-exec/src/operators/subquery_join.rs:454` | An uncorrelated fixed-width scalar subquery. | The per-row subquery join loop. | Observed: TPC-H Q15, Q22. SF5 Parquet: TPC-H Q15, Q22; 6 TPC-DS queries. |
 | `join-in-membership-index` | `crates/goose-exec/src/operators/subquery_join.rs:394` | An `IN` mark join without a fallible residual. | Per-row equality over the subquery domain. | SF5 Parquet: TPC-DS DS45. |
 | `join-set-op-dedup` | `crates/goose-exec/src/engine/set_op_dedup.rs:351,465` | `INTERSECT` or `EXCEPT` (without `ALL`): a key-only distinct aggregate over a null-safe semi or anti join without a residual. | A semi or anti join followed by a hash aggregate. | Expected: TPC-DS DS08, DS14, DS38 (`INTERSECT`) and DS87 (`EXCEPT`); not yet measured. |
+| `join-cross-fanout` | `crates/goose-exec/src/engine/pipeline/cross_fanout.rs:128,242` | A keyless cross join whose pipeline source started fewer drivers than are available, with at least 65,536 projected probe-by-build pairs, and an unordered sink. | Probe on the source driver only. | Not yet measured. |
 
 ### Windows
 

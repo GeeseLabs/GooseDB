@@ -3725,3 +3725,102 @@ fn cross_join_residual_filter_lazy_materialization_and_edge_cases() {
         assert!(run(join_type, &probe_data, &build_data, Some(always_false)).is_empty());
     }
 }
+
+#[test]
+fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
+    use goose_ir::BinaryOp;
+    use goose_ir::binary;
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("p_tag", DataType::Int64, false),
+    ]));
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("b", DataType::Int64, false),
+        Field::new("b_tag", DataType::Int64, false),
+    ]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let probe = scalar_batch(
+        probe_schema.clone(),
+        &[&ints(0..7), &ints((0..7).map(|i| i * 10))],
+    );
+    let build = scalar_batch(
+        build_schema.clone(),
+        &[&ints(0..11), &ints((0..11).map(|i| i * 100))],
+    );
+    let total_pairs = probe.num_rows * build.num_rows;
+    let projection = (vec![0], vec![0]);
+    let filter = binary(col("p"), BinaryOp::Lt, col("b"));
+
+    let collect_pairs = |batches: &[RowVector]| -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        for batch in batches {
+            for r in batch.active_indices() {
+                let (ScalarValue::Int64(p), ScalarValue::Int64(b)) =
+                    (batch.column(0).get_scalar(r), batch.column(1).get_scalar(r))
+                else {
+                    unreachable!()
+                };
+                out.push((p, b));
+            }
+        }
+        out
+    };
+
+    for join_type in [JoinType::Cross, JoinType::Inner] {
+        let ht = table(vec![build.clone()], build_schema.clone(), &[], join_type);
+        for residual in [None, Some(&filter)] {
+            let expected = collect_pairs(
+                &ht.probe_chunks(&probe, &[], residual, &out_schema, Some(&projection), 5)
+                    .unwrap(),
+            );
+            for tile_size in [1usize, 3, 7, 13, total_pairs + 5] {
+                let mut tiled_batches = Vec::new();
+                let spec = ProbeSpec {
+                    probe_keys: &[],
+                    residual_filter: residual,
+                    output_schema: &out_schema,
+                    output_projection: Some(&projection),
+                    batch_size: 4,
+                };
+                for start in (0..total_pairs).step_by(tile_size) {
+                    let end = (start + tile_size).min(total_pairs);
+                    ht.probe_cross_range(&probe, &spec, start..end, |batch| {
+                        tiled_batches.push(batch);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                assert_eq!(
+                    collect_pairs(&tiled_batches),
+                    expected,
+                    "join_type={join_type:?} tile_size={tile_size} residual={}",
+                    residual.is_some()
+                );
+            }
+            // Empty and out-of-range slices must emit zero batches cleanly.
+            let mut empty_batches = Vec::new();
+            let spec = ProbeSpec {
+                probe_keys: &[],
+                residual_filter: residual,
+                output_schema: &out_schema,
+                output_projection: Some(&projection),
+                batch_size: 4,
+            };
+            ht.probe_cross_range(&probe, &spec, 5..5, |b| {
+                empty_batches.push(b);
+                Ok(())
+            })
+            .unwrap();
+            ht.probe_cross_range(&probe, &spec, total_pairs..total_pairs + 10, |b| {
+                empty_batches.push(b);
+                Ok(())
+            })
+            .unwrap();
+            assert!(empty_batches.is_empty());
+        }
+    }
+}

@@ -22,6 +22,7 @@
 //! - [`sink`] builds per-driver sinks and merges them; [`scheduling`] runs the driver tasks.
 
 mod copartitioned_join;
+pub(super) mod cross_fanout;
 pub(crate) mod decompose;
 mod driver_source;
 pub(crate) mod join_build;
@@ -48,6 +49,7 @@ use goose_vector::SinkRuntime;
 use parking_lot::Mutex;
 
 pub(super) use self::copartitioned_join::CoPartitionedJoinSource;
+pub(in crate::engine) use self::cross_fanout::CrossJoinFanout;
 use self::decompose::decompose_for_sink;
 pub(super) use self::decompose::decompose_pipeline;
 pub(super) use self::join_build::join_materialized_probe;

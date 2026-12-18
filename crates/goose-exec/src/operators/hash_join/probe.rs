@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 use goose_ir::Expr;
+use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::Bitmap;
@@ -462,7 +463,10 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
 
     #[inline]
     fn finish_wall(&self, t0: Instant) {
-        let total_ns = t0.elapsed().as_nanos() as u64;
+        self.finish_wall_ns(t0.elapsed().as_nanos() as u64);
+    }
+
+    fn finish_wall_ns(&self, total_ns: u64) {
         self.table
             .metrics
             .add_wall_ns(total_ns.saturating_sub(self.downstream_ns));
@@ -1221,6 +1225,27 @@ impl HashJoinTable {
         Ok(())
     }
 
+    /// Probes a contiguous linear sub-range `pair_range` of the Cartesian product
+    /// `0..(compact_probe.num_rows * self.build_batch.num_rows)`.
+    ///
+    /// Callers must pass a compacted `compact_probe` (`selection.is_none()`) and
+    /// account for `rows_in` / `batches_in` once per input batch before fanning out.
+    pub fn probe_cross_range(
+        &self,
+        compact_probe: &RowVector,
+        spec: &ProbeSpec<'_>,
+        pair_range: std::ops::Range<usize>,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        debug_assert!(compact_probe.selection.is_none());
+        let start_ns = GlobalContext::current().monotonic_ns();
+        self.probe_cross_pairs(compact_probe, spec, pair_range, emit_batch, || {
+            GlobalContext::current()
+                .monotonic_ns()
+                .saturating_sub(start_ns)
+        })
+    }
+
     fn probe_cross(
         &self,
         compact_probe: &RowVector,
@@ -1228,14 +1253,38 @@ impl HashJoinTable {
         t0: Instant,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let chunk_limit = spec.batch_size.max(1);
         let probe_rows = compact_probe.num_rows;
         let bn = self.build_batch.num_rows;
         if probe_rows == 0 || bn == 0 {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(());
         }
-        let cap = (probe_rows.saturating_mul(bn)).min(chunk_limit);
+        // Both counts are below `u32::MAX`, so their product fits in a 64-bit `usize`.
+        self.probe_cross_pairs(compact_probe, spec, 0..probe_rows * bn, emit_batch, || {
+            t0.elapsed().as_nanos() as u64
+        })
+    }
+
+    fn probe_cross_pairs(
+        &self,
+        compact_probe: &RowVector,
+        spec: &ProbeSpec<'_>,
+        pair_range: std::ops::Range<usize>,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+        elapsed_ns: impl Fn() -> u64,
+    ) -> exn::Result<(), ExecError> {
+        let chunk_limit = spec.batch_size.max(1);
+        let probe_rows = compact_probe.num_rows;
+        let bn = self.build_batch.num_rows;
+        let max_pairs = probe_rows.saturating_mul(bn);
+        let start = pair_range.start.min(max_pairs);
+        let end = pair_range.end.min(max_pairs);
+        if probe_rows == 0 || bn == 0 || start >= end {
+            self.metrics.add_wall_ns(elapsed_ns());
+            return Ok(());
+        }
+        let range_len = end - start;
+        let cap = range_len.min(chunk_limit);
         let mut emitter = ProbeEmitter::new(self, compact_probe, spec, emit_batch);
         let mut out_p = Vec::with_capacity(cap);
         let mut out_b = Vec::with_capacity(cap);
@@ -1279,30 +1328,54 @@ impl HashJoinTable {
                 cb.clear();
                 Ok(())
             };
-            for pr in 0..probe_rows as u32 {
-                for br in 0..bn as u32 {
-                    cand_p.push(pr);
-                    cand_b.push(br);
+            let mut pr = start / bn;
+            let mut br = start % bn;
+            let mut remaining = range_len;
+            while remaining > 0 {
+                let row_rem = remaining.min(bn - br);
+                let pr_u32 = pr as u32;
+                let mut b = br;
+                let b_end = br + row_rem;
+                while b < b_end {
+                    let step = (b_end - b).min(chunk_limit - cand_p.len());
+                    cand_p.resize(cand_p.len() + step, pr_u32);
+                    cand_b.extend(b as u32..(b + step) as u32);
+                    b += step;
                     if cand_p.len() >= chunk_limit {
                         eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
                     }
                 }
+                remaining -= row_rem;
+                pr += 1;
+                br = 0;
             }
             eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
             emitter.flush(&mut out_p, &mut out_b, false)?;
         } else {
-            for pr in 0..probe_rows as u32 {
-                for br in 0..bn as u32 {
-                    out_p.push(pr);
-                    out_b.push(br);
+            let mut pr = start / bn;
+            let mut br = start % bn;
+            let mut remaining = range_len;
+            while remaining > 0 {
+                let row_rem = remaining.min(bn - br);
+                let pr_u32 = pr as u32;
+                let mut b = br;
+                let b_end = br + row_rem;
+                while b < b_end {
+                    let step = (b_end - b).min(chunk_limit - out_p.len());
+                    out_p.resize(out_p.len() + step, pr_u32);
+                    out_b.extend(b as u32..(b + step) as u32);
+                    b += step;
                     if out_p.len() >= chunk_limit {
                         emitter.flush(&mut out_p, &mut out_b, false)?;
                     }
                 }
+                remaining -= row_rem;
+                pr += 1;
+                br = 0;
             }
             emitter.flush(&mut out_p, &mut out_b, false)?;
         }
-        emitter.finish_wall(t0);
+        emitter.finish_wall_ns(elapsed_ns());
         Ok(())
     }
 
