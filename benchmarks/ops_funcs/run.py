@@ -194,7 +194,7 @@ def run_once(goose: str, case: Case, threads: int, timeout: float) -> dict[str, 
     try:
         payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise CaseError(f"unparseable output: {stdout[:200]!r}") from exc
+        raise CaseError(f"unparsable output: {stdout[:200]!r}") from exc
     check_result(case, payload.get("rows"))
     wall_ms = float(payload.get("wall_ms", 0.0))
     if not wall_ms > 0.0:
