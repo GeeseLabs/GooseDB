@@ -397,76 +397,78 @@ export function CatalogSidebar({
                               }}
                             >
                               <span
-                                className="mono truncate text-[12px]"
+                                className="mono max-w-full truncate text-[12px]"
                                 style={{ color: "var(--ink-2)" }}
                               >
                                 {file.name}
                               </span>
                               {file.rel_path !== file.name && (
                                 <span
-                                  className="mono truncate text-[10px]"
+                                  className="mono max-w-full truncate text-[10px]"
                                   style={{ color: "var(--ink-muted)" }}
                                 >
                                   {file.rel_path}
                                 </span>
                               )}
                             </button>
-                            <div className="flex shrink-0 items-center gap-1 group-hover:hidden">
-                              <span className="mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
-                                {fmtBytes(file.size_bytes)}
-                              </span>
-                              <span className={`pill !px-1.5 !py-0 !text-[9px] ${badge.tone}`}>
-                                {badge.label}
-                              </span>
-                            </div>
-                            <div className="hidden shrink-0 items-center gap-0.5 group-hover:inline-flex">
-                              <button
-                                className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                                style={{
-                                  background: "var(--accent)",
-                                  color: "var(--accent-fg)",
-                                }}
-                                title={`Run SELECT * FROM '${file.rel_path}' LIMIT 100`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onLoadSql(selectSql);
-                                  onRunSql(selectSql);
-                                }}
-                              >
-                                Query
-                              </button>
-                              <button
-                                className="rounded px-1 py-0.5 text-[10px] font-semibold"
-                                style={{
-                                  background: "var(--surface)",
-                                  border: "1px solid var(--border-soft)",
-                                  color: "var(--ink-2)",
-                                }}
-                                title={`Run DESCRIBE '${file.rel_path}'`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onLoadSql(describeSql);
-                                  onRunSql(describeSql);
-                                }}
-                              >
-                                DESC
-                              </button>
-                              <button
-                                className="rounded px-1 py-0.5 text-[10px] font-semibold"
-                                style={{
-                                  background: "var(--surface)",
-                                  border: "1px solid var(--border-soft)",
-                                  color: "var(--ink-2)",
-                                }}
-                                title={`Run SUMMARIZE SELECT * FROM '${file.rel_path}'`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onLoadSql(summarizeSql);
-                                  onRunSql(summarizeSql);
-                                }}
-                              >
-                                SUM
-                              </button>
+                            <div className="catalog-controls">
+                              <div className="catalog-badges flex items-center gap-1">
+                                <span className="mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                                  {fmtBytes(file.size_bytes)}
+                                </span>
+                                <span className={`pill !px-1.5 !py-0 !text-[9px] ${badge.tone}`}>
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <div className="catalog-actions flex items-center gap-0.5">
+                                <button
+                                  className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                  style={{
+                                    background: "var(--accent)",
+                                    color: "var(--accent-fg)",
+                                  }}
+                                  title={`Run SELECT * FROM '${file.rel_path}' LIMIT 100`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onLoadSql(selectSql);
+                                    onRunSql(selectSql);
+                                  }}
+                                >
+                                  Query
+                                </button>
+                                <button
+                                  className="rounded px-1 py-0.5 text-[10px] font-semibold"
+                                  style={{
+                                    background: "var(--surface)",
+                                    border: "1px solid var(--border-soft)",
+                                    color: "var(--ink-2)",
+                                  }}
+                                  title={`Run DESCRIBE '${file.rel_path}'`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onLoadSql(describeSql);
+                                    onRunSql(describeSql);
+                                  }}
+                                >
+                                  DESC
+                                </button>
+                                <button
+                                  className="rounded px-1 py-0.5 text-[10px] font-semibold"
+                                  style={{
+                                    background: "var(--surface)",
+                                    border: "1px solid var(--border-soft)",
+                                    color: "var(--ink-2)",
+                                  }}
+                                  title={`Run SUMMARIZE SELECT * FROM '${file.rel_path}'`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onLoadSql(summarizeSql);
+                                    onRunSql(summarizeSql);
+                                  }}
+                                >
+                                  SUM
+                                </button>
+                              </div>
                             </div>
                           </div>
                         );
@@ -556,43 +558,45 @@ export function CatalogSidebar({
                                     {item.name}
                                   </span>
                                 </button>
-                                <div className="flex shrink-0 items-center gap-1 group-hover:hidden">
-                                  {storage && (
-                                    <span className="pill !px-1 !py-0 !text-[9px]" title={item.location ?? item.paths[0]}>
-                                      {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
-                                      {storage.scheme}
+                                <div className="catalog-controls">
+                                  <div className="catalog-badges flex items-center gap-1">
+                                    {storage && (
+                                      <span className="pill !px-1 !py-0 !text-[9px]" title={item.location ?? item.paths[0]}>
+                                        {storage.remote ? <Cloud size={9} /> : <HardDrive size={9} />}
+                                        {storage.scheme}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`pill !px-1.5 !py-0 !text-[9px] ${
+                                        item.kind === "iceberg"
+                                          ? "info"
+                                          : item.kind === "goose"
+                                            ? "accent"
+                                            : ""
+                                      }`}
+                                    >
+                                      {item.kind === "iceberg" && item.formatVersion
+                                        ? `ICEBERG v${item.formatVersion}`
+                                        : item.kind.toUpperCase()}
                                     </span>
-                                  )}
-                                  <span
-                                    className={`pill !px-1.5 !py-0 !text-[9px] ${
-                                      item.kind === "iceberg"
-                                        ? "info"
-                                        : item.kind === "goose"
-                                          ? "accent"
-                                          : ""
-                                    }`}
-                                  >
-                                    {item.kind === "iceberg" && item.formatVersion
-                                      ? `ICEBERG v${item.formatVersion}`
-                                      : item.kind.toUpperCase()}
-                                  </span>
-                                </div>
-                                <div className="hidden shrink-0 items-center gap-1 group-hover:inline-flex">
-                                  <button
-                                    className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                                    style={{
-                                      background: "var(--surface)",
-                                      border: "1px solid var(--border-soft)",
-                                      color: "var(--ink-2)",
-                                    }}
-                                    title={`Insert ${quoteIdent(item.fq)} at cursor`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onInsertAtCursor(quoteIdent(item.fq), item.fq);
-                                    }}
-                                  >
-                                    Insert
-                                  </button>
+                                  </div>
+                                  <div className="catalog-actions flex items-center gap-1">
+                                    <button
+                                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                      style={{
+                                        background: "var(--surface)",
+                                        border: "1px solid var(--border-soft)",
+                                        color: "var(--ink-2)",
+                                      }}
+                                      title={`Insert ${quoteIdent(item.fq)} at cursor`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onInsertAtCursor(quoteIdent(item.fq), item.fq);
+                                      }}
+                                    >
+                                      Insert
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                               {hasDetails && isExp && (
@@ -803,7 +807,7 @@ export function CatalogSidebar({
                       <span>{fmtNum(h.rows)} rows</span>
                     </div>
                     <button
-                      className="hidden text-[10px] font-bold underline group-hover:inline"
+                      className="text-[10px] font-bold underline opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                       onClick={() => onLoadSql(h.sql)}
                     >
                       Edit
