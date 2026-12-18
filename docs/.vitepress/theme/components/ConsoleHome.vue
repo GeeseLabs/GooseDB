@@ -33,35 +33,35 @@ const heroPillars = computed(() =>
     ? [
         {
           num: '01',
-          title: '进程内、CLI 与 Web Console',
-          desc: '嵌入 Python、Rust 或 C11，或用 goose ui 一键打开零外链本地工作台。',
+          title: '随处运行 SQL',
+          desc: '嵌入 Python、Rust、C11，或用 goose ui 启动本地工作台。',
         },
         {
           num: '02',
-          title: 'Zero-Catalog Iceberg v3',
-          desc: '直接基于 S3 条件写读写 Parquet 与 Iceberg，无需 Hive Metastore 或目录服务。',
+          title: '零目录 Iceberg v3',
+          desc: 'S3 条件写直查直写 Parquet 与 Iceberg，无需目录服务。',
         },
         {
           num: '03',
-          title: '有界内存与无状态扩展',
-          desc: '单机严格内存上限 + 自动 LZ4 落盘，同一条 SQL 无缝扩展到可缩零集群。',
+          title: '有界内存与弹性扩展',
+          desc: '硬内存上限自动 LZ4 落盘，无缝扩至无状态鹅群。',
         },
       ]
     : [
         {
           num: '01',
-          title: 'In-Process, CLI & Web Console',
-          desc: 'Embed in Python, Rust, or C11 — or inspect local Parquet & Iceberg immediately with goose ui.',
+          title: 'SQL Everywhere',
+          desc: 'Python, Rust, C11, CLI, or zero-setup goose ui.',
         },
         {
           num: '02',
-          title: 'Zero-Catalog Iceberg v3',
-          desc: 'Read and publish Parquet and Apache Iceberg straight on S3 conditional writes, no metastore needed.',
+          title: 'Zero-Catalog Iceberg',
+          desc: 'Query & write Parquet and Iceberg straight on S3.',
         },
         {
           num: '03',
-          title: 'Bounded Elastic Scale-Out',
-          desc: 'Hard memory caps with automatic LZ4 spill on one host; identical SQL across stateless workers.',
+          title: 'Bounded & Elastic',
+          desc: 'Hard memory caps with LZ4 spill, or scale to a flock.',
         },
       ],
 )
@@ -72,6 +72,7 @@ interface ArchTopology {
   key: ArchKey
   num: string
   tabTitle: string
+  tabShort: string
   nodes: { k: string; v: string; s: string; core?: boolean }[]
   specs: [string, string][]
   file: string
@@ -84,120 +85,121 @@ interface ArchTopology {
 const archTopologies = computed<ArchTopology[]>(() => [
   {
     key: 'local',
-    num: isZh.value ? '拓扑 01' : 'TOPOLOGY 01',
-    tabTitle: isZh.value ? '进程内与内置工作台' : 'In-Process & Embedded Console',
+    num: isZh.value ? '拓扑 01' : '01',
+    tabTitle: isZh.value ? '进程内与工作台' : 'In-Process & UI',
+    tabShort: isZh.value ? '单机嵌入' : 'In-Process',
     nodes: [
       {
         k: isZh.value ? '客户端' : 'CLIENT',
         v: 'CLI / Python / C11',
-        s: isZh.value ? 'Arrow C Stream 零拷贝' : 'Zero-copy Arrow C Stream',
+        s: isZh.value ? 'Arrow 零拷贝' : 'Arrow C Stream',
       },
       {
         k: isZh.value ? '引擎' : 'ENGINE',
         v: isZh.value ? 'GooseDB 进程内引擎' : 'GooseDB In-Process',
-        s: isZh.value ? 'Rust 向量化 + goose ui' : 'Vectorized Rust + goose ui',
+        s: isZh.value ? 'Rust 向量化 + goose ui' : 'Rust SIMD + goose ui',
         core: true,
       },
       {
         k: isZh.value ? '开放格式' : 'OPEN DATA',
         v: 'Parquet / Iceberg',
-        s: isZh.value ? '本地 NVMe 或 S3 / GCS' : 'Local NVMe or S3 / GCS',
+        s: isZh.value ? '本地 NVMe 或 S3' : 'Local NVMe or S3',
       },
     ],
     specs: [
       [isZh.value ? '部署形态' : 'FOOTPRINT', isZh.value ? '单静态二进制' : '1 static binary'],
       [isZh.value ? '内存上限' : 'MEMORY CAP', '--memory-limit 512M'],
-      [isZh.value ? '本地控制台' : 'WORKBENCH', 'goose ui (air-gapped)'],
+      [isZh.value ? '控制台' : 'WORKBENCH', 'goose ui (air-gapped)'],
     ],
     file: 'local_embedded.py',
     code: `import pygoose
 
-# Query local Parquet directly, or launch goose ui ./warehouse
 res = pygoose.sql("""
   SELECT o_orderstatus, COUNT(*) AS n
   FROM read_parquet('./orders/*.parquet')
   GROUP BY 1 ORDER BY 1
 """)
 res.show()`,
-    foot: isZh.value ? '零依赖安装 · 与 PyArrow / Polars 零拷贝互通' : 'Zero server setup · PyArrow & Polars zero-copy',
+    foot: isZh.value ? 'PyArrow / Polars 零拷贝互通' : 'PyArrow & Polars zero-copy',
     guideLink: isZh.value ? '/zh/guide/quickstart' : '/guide/quickstart',
-    guideLabel: isZh.value ? '快速上手 →' : 'Open Quickstart →',
+    guideLabel: isZh.value ? '快速上手 →' : 'Quickstart →',
   },
   {
     key: 'lakehouse',
-    num: isZh.value ? '拓扑 02' : 'TOPOLOGY 02',
-    tabTitle: isZh.value ? '零目录 Iceberg v3 湖仓' : 'Zero-Catalog Iceberg v3 Lakehouse',
+    num: isZh.value ? '拓扑 02' : '02',
+    tabTitle: isZh.value ? '零目录 Iceberg v3' : 'Zero-Catalog Iceberg',
+    tabShort: isZh.value ? 'Iceberg' : 'Iceberg v3',
     nodes: [
       {
         k: 'OLTP WAL',
         v: 'PostgreSQL + Postberg',
-        s: isZh.value ? '亚秒级 Iceberg v3 同步' : 'Sub-second Iceberg v3 DVs',
+        s: isZh.value ? '亚秒级 CDC 同步' : 'Sub-second CDC',
       },
       {
         k: isZh.value ? '湖仓分析' : 'ANALYTICS',
         v: 'GooseDB + GooseFlow',
-        s: isZh.value ? '动态表 + CHECK 质量闸门' : 'Dynamic Tables + CHECK gates',
+        s: isZh.value ? '动态表 + CHECK 闸门' : 'Dynamic Tables + CHECK',
         core: true,
       },
       {
-        k: isZh.value ? '纯对象存储' : 'STORAGE',
+        k: isZh.value ? '对象存储' : 'STORAGE',
         v: 'Pure S3 / MinIO',
-        s: isZh.value ? 'S3 条件写 · 零目录服务' : 'S3 conditional writes (0 catalog)',
+        s: isZh.value ? 'S3 条件写 · 零目录' : 'S3 conditional writes',
       },
     ],
     specs: [
-      [isZh.value ? '目录服务' : 'CATALOG SERVER', isZh.value ? '无需部署' : 'None required'],
+      [isZh.value ? '目录服务' : 'CATALOG', isZh.value ? '无需部署' : 'None required'],
       [isZh.value ? '时间旅行' : 'TIME TRAVEL', 'FOR VERSION AS OF'],
-      [isZh.value ? 'CDC 延迟' : 'CDC LATENCY', isZh.value ? '亚秒级落盘' : 'Sub-second flush'],
+      [isZh.value ? 'CDC 延迟' : 'CDC LATENCY', isZh.value ? '亚秒级' : 'Sub-second'],
     ],
     file: 'lakehouse_iceberg.sql',
-    code: `-- Zero Hive Metastore, zero Kafka, zero Flink
+    code: `-- Zero Metastore, zero Kafka, zero Flink
 CREATE TABLE curated.revenue
 USING ICEBERG LOCATION 's3://lakehouse/curated'
 AS SELECT day, SUM(amount) AS rev
 FROM iceberg_scan('s3://lakehouse/orders')
 GROUP BY 1;`,
-    foot: isZh.value ? '仓库内置 5 分钟 Docker Compose 完整湖仓演示' : '5-minute Docker Compose stack included in repo',
+    foot: isZh.value ? '内置 5 分钟 Docker 湖仓演示' : '5-min Docker Compose in repo',
     guideLink: isZh.value ? '/zh/guide/data-sources' : '/guide/data-sources',
-    guideLabel: isZh.value ? '数据源与 Iceberg →' : 'Iceberg & Storage →',
+    guideLabel: isZh.value ? '数据源 →' : 'Data Sources →',
   },
   {
     key: 'cluster',
-    num: isZh.value ? '拓扑 03' : 'TOPOLOGY 03',
-    tabTitle: isZh.value ? '无状态弹性集群（Flock）' : 'Stateless Elastic Flock',
+    num: isZh.value ? '拓扑 03' : '03',
+    tabTitle: isZh.value ? '无状态弹性集群' : 'Stateless Flock',
+    tabShort: isZh.value ? '弹性集群' : 'Elastic Flock',
     nodes: [
       {
         k: isZh.value ? '调度层' : 'DISPATCH',
-        v: isZh.value ? '无外部库协调节点' : 'Stateless Coordinator',
-        s: isZh.value ? '零外置元数据库' : 'Zero external metadata DB',
+        v: isZh.value ? '无状态协调节点' : 'Stateless Coordinator',
+        s: isZh.value ? '零外置元数据库' : 'Zero metadata DB',
       },
       {
         k: isZh.value ? '执行层' : 'EXECUTION',
         v: isZh.value ? '16 × 弹性 Worker' : '16 × Elastic Workers',
-        s: isZh.value ? '直连 TCP + 信用流控' : 'Direct TCP + Credit Flow',
+        s: isZh.value ? '直连 TCP + 流控' : 'Direct TCP + flow control',
         core: true,
       },
       {
-        k: isZh.value ? '冷读实测' : 'RESULT',
+        k: isZh.value ? '实测' : 'RESULT',
         v: '1.03B rows/s Cold S3',
-        s: isZh.value ? '约 $0.21 Spot 算力 / TB' : '~$0.21 Spot compute / TB',
+        s: isZh.value ? '约 $0.21 Spot / TB' : '~$0.21 Spot / TB',
       },
     ],
     specs: [
       ['SHUFFLE', 'Direct TCP / S3'],
-      [isZh.value ? '弹性伸缩' : 'SCALE-TO-ZERO', isZh.value ? '无状态节点池' : 'Stateless worker pool'],
-      [isZh.value ? '客户端改造' : 'CLIENT CHANGE', isZh.value ? 'SQL 零改写' : 'Zero SQL rewrite'],
+      [isZh.value ? '伸缩模式' : 'SCALING', isZh.value ? '无状态可缩零' : 'Scale-to-zero'],
+      [isZh.value ? 'SQL 改写' : 'REWRITE', isZh.value ? '零改写' : 'Zero SQL change'],
     ],
     file: 'cluster_flock.sh',
-    code: `# Exact same SQL — dispatched to an elastic flock
+    code: `# Same SQL, dispatched to an elastic flock
 export GOOSE_ENDPOINT=https://flock.internal:8080
 goose sql "CALL tpch(6)"
 
-# Attach stateless workers dynamically
 goose worker --join http://coordinator:8080`,
-    foot: isZh.value ? '16 × i8g.2xlarge 冷读 S3 1 TB TPC-H 22 题仅 246.0 s' : '246.0 s TPC-H SF1000 across 16 × i8g.2xlarge on cold S3',
+    foot: isZh.value ? '16 × i8g.2xlarge · 冷 S3 1 TB 仅 246.0 s' : '16 × i8g.2xlarge · 246.0 s cold S3',
     guideLink: isZh.value ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster',
-    guideLabel: isZh.value ? '本地到集群指南 →' : 'Local to Cluster →',
+    guideLabel: isZh.value ? '本地到集群 →' : 'Cluster Guide →',
   },
 ])
 
@@ -231,6 +233,7 @@ interface BenchBarRow {
 interface BenchScale {
   key: BenchScaleKey
   label: string
+  labelShort: string
   num: string
   badge: string
   copy: string
@@ -250,23 +253,24 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 'sf100',
     label: isZh.value ? '100 GB · 单机' : '100 GB · Single Node',
+    labelShort: isZh.value ? '100G 单机' : '100 GB · 1N',
     num: `${sf100Total} s`,
     badge: isZh.value ? `${allSummary.goose_wins}/${allSummary.count} 胜 · 0 落盘` : `${allSummary.goose_wins}/${allSummary.count} WINS · 0 SPILL`,
     copy: isZh.value
-      ? `单机 16 核冷读 100 GB Parquet 全量 121 题（TPC-H + ClickBench + TPC-DS）——几何平均提速 ${sf100Geomean}×，峰值内存仅为基线 ${sf100Rss}×，全程零落盘。`
-      : `All ${allSummary.count} cold-cache Parquet queries across TPC-H, ClickBench, and TPC-DS on 16 cores — ${sf100Geomean}× geomean speedup at ${sf100Rss}× peak RSS with zero disk spill.`,
+      ? `16 核冷读 100 GB 全量 121 题，快 ${sf100Geomean}×，峰值内存仅 ${sf100Rss}×。`
+      : `121 cold Parquet queries on 16 cores — ${sf100Geomean}× faster at ${sf100Rss}× peak RSS.`,
     facts: [
-      [isZh.value ? '测试机型' : 'HARDWARE', '1 × i8g.4xlarge (16 vCPU)'],
-      [isZh.value ? '内存与落盘' : 'MEMORY', isZh.value ? `${sf100Rss}× 峰值内存 · 0 落盘` : `${sf100Rss}× peak RSS · 0 spill`],
+      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.4xlarge (16 vCPU)'],
+      [isZh.value ? '内存' : 'MEMORY', isZh.value ? `${sf100Rss}× 峰值 · 0 落盘` : `${sf100Rss}× RSS · 0 spill`],
     ],
-    visTitle: isZh.value ? '100 GB 冷缓存总耗时与内存对比（越低越好）' : '100 GB COLD-CACHE WALL TIME & RSS (LOWER IS BETTER)',
+    visTitle: isZh.value ? '耗时与内存（越低越好）' : 'WALL TIME & RSS (LOWER IS BETTER)',
     legend: [
       ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '单机基线' : 'Single-Node Baseline'],
+      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题冷读总耗时' : 'All 121 Cold Queries (Total)',
+        name: isZh.value ? '121 题冷读总耗时' : '121 Cold Queries',
         gooseText: `${sf100Total} s`,
         peerText: `${sf100Peer} s`,
         goosePct: sf100Pct,
@@ -274,7 +278,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存占用（几何平均）' : 'Peak Memory Footprint (Geomean)',
+        name: isZh.value ? '峰值内存（几何平均）' : 'Peak RSS (Geomean)',
         gooseText: `${sf100Rss}×`,
         peerText: '1.00×',
         goosePct: Math.round(allSummary.rss_geomean_ratio * 100),
@@ -282,7 +286,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'teal',
       },
       {
-        name: isZh.value ? '硬内存上限压测（512 MiB · 1400 万行 Join）' : 'Hard-Cap Stress (512 MiB · 14M-row Join)',
+        name: isZh.value ? '512 MiB 上限 · 1400 万行 Join' : '512 MiB Cap · 14M Join',
         gooseText: isZh.value ? '~19 s · 0 OOM' : '~19 s · 0 OOM',
         goosePct: 32,
         tone: 'teal',
@@ -292,23 +296,24 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 'sf1000',
     label: isZh.value ? '1 TB · 单机' : '1 TB · Single Node',
+    labelShort: isZh.value ? '1TB 单机' : '1 TB · 1N',
     num: '449.8 s',
-    badge: isZh.value ? '1.83× 几何平均' : '1.83× GEOMEAN',
+    badge: isZh.value ? '1.83× 提速' : '1.83× GEOMEAN',
     copy: isZh.value
-      ? '单台 32 核 NVMe 主机冷读 1 TB 全量 121 题，赢下 117/121 题且峰值内存比基线低 62–71%，TPC-H 22/22 全部无 OOM 跑完。'
-      : 'Full 1 TB analytical suite on one 32-core NVMe host — winning 117 of 121 queries while keeping peak memory 62–71% lower than baseline.',
+      ? '单机冷读 1 TB 赢 117/121 题，峰值内存低 62–71%，全程零 OOM。'
+      : '117/121 wins on 1 TB cold NVMe, 62–71% lower peak RSS, zero OOM.',
     facts: [
-      [isZh.value ? '测试机型' : 'HARDWARE', '1 × i8g.8xlarge (32 vCPU)'],
-      [isZh.value ? '峰值内存' : 'PEAK RSS', isZh.value ? '较基线低 62–71%' : '62–71% lower vs baseline'],
+      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.8xlarge (32 vCPU)'],
+      [isZh.value ? '内存' : 'PEAK RSS', isZh.value ? '低 62–71%' : '62–71% lower'],
     ],
-    visTitle: isZh.value ? '1 TB 单机冷读 NVMe 实测（越低越好）' : '1 TB SINGLE-NODE COLD NVME (LOWER IS BETTER)',
+    visTitle: isZh.value ? '1 TB 单机冷读（越低越好）' : '1 TB COLD NVME (LOWER IS BETTER)',
     legend: [
       ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '单机基线' : 'Single-Node Baseline'],
+      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题 1 TB 冷读总耗时' : '121-Query 1 TB Cold Total',
+        name: isZh.value ? '121 题 · 1 TB 冷读' : '121 Queries · 1 TB',
         gooseText: '449.8 s',
         peerText: '823.1 s',
         goosePct: 55,
@@ -316,7 +321,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存占用（相对基线）' : 'Peak Memory Footprint (Relative)',
+        name: isZh.value ? '峰值内存' : 'Peak RSS',
         gooseText: '0.35×',
         peerText: '1.00×',
         goosePct: 35,
@@ -324,8 +329,8 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'teal',
       },
       {
-        name: isZh.value ? '逐行结果校验通过率' : 'Row-for-Row Verification',
-        gooseText: '121 / 121 exact',
+        name: isZh.value ? '逐行结果校验' : 'Exact Verification',
+        gooseText: '121 / 121',
         goosePct: 100,
         tone: 'teal',
       },
@@ -334,38 +339,39 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 's3_16',
     label: isZh.value ? '1 TB · 16 节点冷 S3' : '1 TB · 16-Node Cold S3',
+    labelShort: isZh.value ? '1TB 16节点' : '1 TB · 16N S3',
     num: '246.0 s',
     badge: '1.03B ROWS/S',
     copy: isZh.value
-      ? '同一条 SQL 无需改写，扩展到 16 台无状态 Spot 节点直读冷 S3 Standard：TPC-H 22 题 4 分 06 秒跑完，0 落盘，总算力成本约 $0.21。'
-      : 'The exact same SQL scaled across 16 stateless Spot workers reading 1 TB straight from cold S3 Standard — 4 min 06 s total, zero spill, ~$0.21 compute.',
+      ? '16 台 Spot 节点直读冷 S3，0 落盘，总算力约 $0.21。'
+      : 'Same SQL on 16 Spot workers reading cold S3 — 0 spill, ~$0.21 compute.',
     facts: [
-      [isZh.value ? '集群规模' : 'CLUSTER', '16 × i8g.2xlarge (128 vCPU)'],
-      [isZh.value ? '估算算力成本' : 'EST. COMPUTE', isZh.value ? '约 $0.21 AWS Spot · 冷 S3' : '~$0.21 AWS Spot · Cold S3'],
+      [isZh.value ? '集群' : 'CLUSTER', '16 × i8g.2xlarge (128 vCPU)'],
+      [isZh.value ? '算力成本' : 'COMPUTE', isZh.value ? '约 $0.21 Spot · 冷 S3' : '~$0.21 Spot · Cold S3'],
     ],
-    visTitle: isZh.value ? '1 TB 冷 S3 16 节点扩展亮点' : '1 TB COLD S3 SCALE-OUT HIGHLIGHTS',
+    visTitle: isZh.value ? '1 TB 冷 S3 扩展实测' : '1 TB COLD S3 SCALE-OUT',
     legend: [
-      ['var(--gl-series-2)', isZh.value ? '16 节点弹性集群' : '16-Node Elastic Flock'],
-      ['var(--gl-accent)', isZh.value ? '单机 NVMe 参考' : '1-Node NVMe Reference'],
+      ['var(--gl-series-2)', isZh.value ? '16 节点' : '16-Node Flock'],
+      ['var(--gl-accent)', isZh.value ? '单机参考' : '1-Node NVMe'],
     ],
     rows: [
       {
-        name: isZh.value ? 'TPC-H SF1000 全套 22 题' : 'TPC-H SF1000 All 22 Queries',
-        gooseText: isZh.value ? '246.0 s（冷 S3）' : '246.0 s (Cold S3)',
-        peerText: isZh.value ? '449.8 s（单机 NVMe）' : '449.8 s (1-Node NVMe)',
+        name: isZh.value ? 'TPC-H SF1000（22 题）' : 'TPC-H SF1000 (22Q)',
+        gooseText: isZh.value ? '246.0 s（冷 S3）' : '246.0 s (S3)',
+        peerText: isZh.value ? '449.8 s（单机）' : '449.8 s (1N)',
         goosePct: 55,
         peerPct: 100,
         tone: 'teal',
       },
       {
-        name: isZh.value ? 'Q01 全表扫描（60 亿行 lineitem）' : 'Q01 Full Scan (6B lineitem rows)',
-        gooseText: '5.85 s · 1.03B rows/s',
+        name: isZh.value ? 'Q01 扫描（60 亿行）' : 'Q01 Scan (6B rows)',
+        gooseText: '5.85 s · 1.03B/s',
         goosePct: 88,
         tone: 'teal',
       },
       {
-        name: isZh.value ? '跨阶段直连 Shuffle 与落盘' : 'Inter-Stage Shuffle & Spill',
-        gooseText: isZh.value ? 'Direct TCP · 0 落盘' : 'Direct TCP · 0 spill',
+        name: 'Direct TCP Shuffle',
+        gooseText: isZh.value ? '0 落盘' : '0 spill',
         goosePct: 72,
         tone: 'goose',
       },
@@ -398,8 +404,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? 'IO 通信工兵' : 'IO Comms',
     metric: 'DIRECT TCP · ARROW IPC',
     desc: isZh.value
-      ? '背压流控与零拷贝直连 Shuffle，把节点间数据传输压到极致。'
-      : 'Credit-based backpressure and zero-copy Direct TCP / object-store shuffle between stages.',
+      ? '零拷贝 Direct TCP 与背压流控 Shuffle。'
+      : 'Zero-copy Direct TCP & credit-based shuffle.',
     src: withBase('/brand/workers/worker-01-comms.webp'),
     alt: 'Worker 01 IO Comms Goose',
     z: 1,
@@ -411,8 +417,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '重载扫描工兵' : 'Parquet Scan',
     metric: '1.03B ROWS/S · COLD S3',
     desc: isZh.value
-      ? '谓词下推、行组裁剪与并行异步预取，冷读 Parquet 与 Iceberg 不减速。'
-      : 'Predicate pushdown, row-group pruning, and parallel async prefetch on cold NVMe & S3.',
+      ? '谓词下推、行组裁剪与并行异步预取。'
+      : 'Row-group pruning and async prefetch on NVMe & S3.',
     src: withBase('/brand/workers/worker-02-ibeam.webp'),
     alt: 'Worker 02 Heavy Lift Parquet Scan Goose',
     z: 2,
@@ -424,8 +430,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '首席系统架构鹅' : 'Chief Systems Goose',
     metric: '121/121 VERIFIED · 0 OOM',
     desc: isZh.value
-      ? '统一规划与有界调度，让单机进程与弹性集群跑同一条 SQL 计划。'
-      : 'Unified optimizer and bounded scheduler running the exact same SQL locally or across a flock.',
+      ? '统一优化器与有界调度，单机集群同计划。'
+      : 'One optimizer & bounded scheduler, laptop to flock.',
     src: withBase('/brand/mascot-builder-vest.webp'),
     alt: 'Chief Systems Goose with hard hat, reflective vest, coffee and clipboard',
     z: 3,
@@ -437,8 +443,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '向量执行工兵' : 'Vector Exec',
     metric: 'SIMD · 1.83× GEOMEAN',
     desc: isZh.value
-      ? '面向列存批处理的 Rust SIMD 向量化算子，跑满每一颗 CPU 核心。'
-      : 'Columnar vectorized Rust operators tuned to saturate every CPU core and L2/L3 cache line.',
+      ? '列存 Rust SIMD 算子，跑满每颗核心。'
+      : 'Columnar Rust SIMD operators built to saturate every core.',
     src: withBase('/brand/workers/worker-03-rack.webp'),
     alt: 'Worker 03 Server Rack Vector Exec Goose',
     z: 2,
@@ -450,8 +456,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '内存落盘卫士' : 'Spill Guard',
     metric: 'LZ4 SPILL · HARD CAP',
     desc: isZh.value
-      ? '硬性内存上限保护与自动 LZ4 磁盘落盘，512 MiB 下照样稳定跑完千万行 Join。'
-      : 'Strict memory cap enforcement with automatic LZ4 grace-hash spill — zero OOM surprises.',
+      ? '硬内存上限 + 自动 LZ4 落盘，全程零 OOM。'
+      : 'Hard memory caps with automatic LZ4 spill — zero OOM.',
     src: withBase('/brand/workers/worker-04-guard.webp'),
     alt: 'Worker 04 Spill Guard Goose',
     z: 1,
@@ -478,42 +484,43 @@ const streetStickers = computed(() => [
   <div class="v2-home">
     <!-- Band 1: Iconic Chiaroscuro Angular Chief Systems Goose Hero -->
     <section class="v2-hero" aria-labelledby="home-heading">
-      <div class="v2-hero-photo" aria-hidden="true">
-        <img
-          :src="withBase('/brand/hero-chiaroscuro-light.webp')"
-          class="v2-hero-img light-only"
-          width="1344"
-          height="756"
-          alt=""
-        />
-        <img
-          :src="withBase('/brand/hero-chiaroscuro-dark.webp')"
-          class="v2-hero-img v2-hero-img-dark dark-only"
-          width="1024"
-          height="1024"
-          alt=""
-        />
-      </div>
+      <div class="v2-hero-main">
+        <div class="v2-hero-photo" aria-hidden="true">
+          <img
+            :src="withBase('/brand/hero-chiaroscuro-light.webp')"
+            class="v2-hero-img light-only"
+            width="1344"
+            height="756"
+            alt=""
+          />
+          <img
+            :src="withBase('/brand/hero-chiaroscuro-dark.webp')"
+            class="v2-hero-img v2-hero-img-dark dark-only"
+            width="1024"
+            height="1024"
+            alt=""
+          />
+        </div>
 
-      <div class="v2-hero-stage">
+        <div class="v2-hero-stage">
         <div class="v2-hero-copy">
           <span class="v2-kicker">
             <span class="v2-kicker-dot" aria-hidden="true" />
-            {{ isZh ? '开源 RUST 分析型 SQL 引擎' : 'OPEN-SOURCE RUST SQL ENGINE' }}
+            {{ isZh ? '开源 RUST SQL 引擎' : 'RUST ANALYTICAL SQL ENGINE' }}
           </span>
           <h1 id="home-heading" class="v2-hero-h1">
             <template v-if="isZh">
-              从一只鹅，<br />到一群鹅<span class="v2-accent-dot">。</span>
+              极速分析 SQL，<br />直查开放数据<span class="v2-accent-dot">。</span>
             </template>
             <template v-else>
-              From one goose<br />to a flock<span class="v2-accent-dot">.</span>
+              Fast SQL for<br />open data<span class="v2-accent-dot">.</span>
             </template>
           </h1>
           <p class="v2-hero-sub">
             {{
               isZh
-                ? '在笔记本进程内原地查询 Parquet 与 Apache Iceberg，或把同一条 SQL 无缝分发到无状态弹性集群——有界内存，无需目录服务。'
-                : 'Query Parquet and Apache Iceberg in-process on a laptop, or dispatch the exact same SQL across stateless workers — bounded memory, zero catalog server required.'
+                ? '单机进程内直查 Parquet 与 Iceberg，同一条 SQL 无缝扩至无状态鹅群。'
+                : 'Query Parquet & Iceberg in-process, or run the same SQL across a stateless flock.'
             }}
           </p>
           <div class="v2-hero-actions">
@@ -535,12 +542,15 @@ const streetStickers = computed(() => [
             </a>
           </div>
           <div class="v2-hero-note">
-            <span>{{ isZh ? '零依赖 Python 与静态 CLI' : 'Zero-dep Python & static CLI' }}</span>
             <button type="button" class="v2-pip-pill" @click="copyPip" :title="isZh ? '点击复制' : 'Click to copy'">
-              <code>pip install pygoose</code>
+              <span class="v2-pip-cmd">
+                <span class="v2-pip-prompt" aria-hidden="true">$</span>
+                <code>pip install pygoose</code>
+              </span>
               <span class="v2-pip-state">{{ pipCopied ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy') }}</span>
             </button>
           </div>
+        </div>
         </div>
       </div>
 
@@ -562,13 +572,13 @@ const streetStickers = computed(() => [
       <div class="v2-wrap">
         <div class="v2-band-head">
           <div>
-            <span class="v2-kicker">{{ isZh ? '01 · 架构演进' : '01 · ARCHITECTURE CONTINUUM' }}</span>
+            <span class="v2-kicker">{{ isZh ? '01 · 架构' : '01 · ARCHITECTURE' }}</span>
             <h2 id="arch-heading" class="v2-band-h2">
-              {{ isZh ? '同一条 SQL 计划，三种运行拓扑。' : 'One SQL plan, three execution topologies.' }}
+              {{ isZh ? '同一条 SQL，三种拓扑。' : 'One SQL plan, three topologies.' }}
             </h2>
           </div>
           <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')" class="v2-band-link">
-            {{ isZh ? '阅读系统架构 →' : 'Architecture & trade-offs →' }}
+            {{ isZh ? '系统架构 →' : 'Architecture →' }}
           </a>
         </div>
 
@@ -585,7 +595,8 @@ const streetStickers = computed(() => [
               @click="activeArchKey = topo.key; archCopied = false"
             >
               <span class="v2-arch-num">{{ topo.num }}</span>
-              <span class="v2-arch-title">{{ topo.tabTitle }}</span>
+              <span class="v2-arch-title v2-arch-title-full">{{ topo.tabTitle }}</span>
+              <span class="v2-arch-title v2-arch-title-short">{{ topo.tabShort }}</span>
             </button>
           </div>
 
@@ -639,10 +650,10 @@ const streetStickers = computed(() => [
           </div>
           <div class="v2-head-links">
             <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="v2-band-link">
-              {{ isZh ? '完整 121 题矩阵 →' : 'Full 121-query matrix →' }}
+              {{ isZh ? '121 题矩阵 →' : '121-query matrix →' }}
             </a>
             <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="v2-band-link v2-band-link-muted">
-              {{ isZh ? '复现协议 →' : 'Reproduce →' }}
+              {{ isZh ? '复现 →' : 'Reproduce →' }}
             </a>
           </div>
         </div>
@@ -660,10 +671,11 @@ const streetStickers = computed(() => [
                 :aria-selected="activeBenchKey === scale.key"
                 @click="activeBenchKey = scale.key"
               >
-                {{ scale.label }}
+                <span class="v2-bench-tab-full">{{ scale.label }}</span>
+                <span class="v2-bench-tab-short">{{ scale.labelShort }}</span>
               </button>
             </div>
-            <span class="v2-bench-method">COLD CACHE · POSIX_FADVISE(DONTNEED) · ROW-VERIFIED</span>
+            <span class="v2-bench-method">COLD CACHE · ROW-VERIFIED</span>
           </div>
 
           <div class="v2-bench-body">
@@ -718,25 +730,25 @@ const streetStickers = computed(() => [
         <div class="v2-band-head">
           <div>
             <span class="v2-kicker">
-              {{ isZh ? '03 · 施工鹅群 · 5 层独立 WORKER' : '03 · EXECUTION CREW · FROM ONE GOOSE TO A FLOCK' }}
+              {{ isZh ? '03 · 弹性鹅群 · 分布式执行' : '03 · ELASTIC FLOCK · SCALE-OUT' }}
             </span>
             <h2 id="flock-crew-heading" class="v2-band-h2">
-              {{ isZh ? '五只工兵鹅，撑起每一段分布式执行。' : 'Five specialists behind every distributed stage.' }}
+              {{ isZh ? '从一只鹅，到一群鹅。' : 'From one goose to a flock.' }}
             </h2>
           </div>
           <span class="v2-wip-pill">
             <span class="v2-wip-led" aria-hidden="true" />
-            {{ isZh ? '高速迭代 · 暂勿用于生产' : 'UNDER ULTRA-FAST CONSTRUCTION · NON-PROD' }}
+            {{ isZh ? '施工中 · 暂勿用于生产' : 'UNDER CONSTRUCTION · NON-PROD' }}
           </span>
         </div>
 
         <div class="flock-stage-shell">
-          <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
           <div
             class="flock-stage-canvas"
             role="group"
             :aria-label="isZh ? 'GooseDB 5 层 Worker 鹅群阵容' : 'GooseDB 5-layer Worker Flock'"
           >
+            <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
             <button
               v-for="member in flockCrew"
               :key="member.id"
@@ -749,7 +761,7 @@ const streetStickers = computed(() => [
               @focus="activeWorkerId = member.id"
               @click="activeWorkerId = member.id"
             >
-              <img :src="member.src" :alt="member.alt" class="flock-layer-img" loading="lazy" />
+              <img :src="member.src" :alt="member.alt" class="flock-layer-img" decoding="async" />
               <span class="flock-layer-tag">{{ member.code }}</span>
             </button>
           </div>
@@ -788,7 +800,7 @@ const streetStickers = computed(() => [
       <div class="v2-wrap">
         <div class="v2-sticker-bar">
           <span class="v2-kicker v2-kicker-muted">
-            {{ isZh ? 'GEESELABS 实验室贴纸 · BUILT BY SYSTEMS ENGINEERS' : 'GEESELABS VINYL PACK · BUILT BY SYSTEMS ENGINEERS' }}
+            {{ isZh ? 'GEESELABS 实验室贴纸' : 'GEESELABS VINYL PACK' }}
           </span>
           <div class="v2-sticker-row">
             <img
@@ -798,7 +810,7 @@ const streetStickers = computed(() => [
               :alt="sticker.alt"
               class="v2-vinyl-sticker"
               :style="{ '--tilt': sticker.tilt }"
-              loading="lazy"
+              decoding="async"
             />
           </div>
         </div>
@@ -810,8 +822,8 @@ const streetStickers = computed(() => [
             <p class="v2-footer-tagline">
               {{
                 isZh
-                  ? '由 GeeseLabs 构建的开源 Rust 分析型 SQL 引擎 · Apache-2.0 许可。'
-                  : 'Open-source Rust analytical SQL engine by GeeseLabs · Apache-2.0 licensed.'
+                  ? '开源 Rust 分析型 SQL 引擎 · Apache-2.0。'
+                  : 'Rust analytical SQL engine · Apache-2.0.'
               }}
             </p>
             <div class="v2-footer-rss">
@@ -897,9 +909,16 @@ const streetStickers = computed(() => [
   overflow: hidden;
 }
 
+.v2-hero-main {
+  position: relative;
+  overflow: hidden;
+}
+
 .v2-hero-photo {
   position: absolute;
-  inset: 0 0 88px 0;
+  inset: 0;
+  max-width: 1320px;
+  margin: 0 auto;
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
@@ -907,19 +926,25 @@ const streetStickers = computed(() => [
 
 .v2-hero-img {
   position: absolute;
-  right: 0;
+  right: clamp(0px, 2.5vw, 36px);
   bottom: 0;
-  width: 100%;
+  width: auto;
   height: 100%;
-  object-fit: cover;
-  object-position: 78% 18%;
+  max-height: 520px;
+  max-width: none;
+  object-fit: contain;
+  object-position: right bottom;
   display: block;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 94%, transparent 100%);
 }
 
 .v2-hero-img-dark {
   object-fit: contain;
   object-position: right bottom;
   background: #0C0D0F;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 94%, transparent 100%);
 }
 
 .v2-hero-photo::after {
@@ -929,9 +954,9 @@ const streetStickers = computed(() => [
   background: linear-gradient(
     90deg,
     var(--hero-fade) 0%,
-    color-mix(in srgb, var(--hero-fade) 94%, transparent) 38%,
-    color-mix(in srgb, var(--hero-fade) 22%, transparent) 58%,
-    transparent 74%
+    color-mix(in srgb, var(--hero-fade) 94%, transparent) 40%,
+    color-mix(in srgb, var(--hero-fade) 18%, transparent) 56%,
+    transparent 68%
   );
 }
 
@@ -1030,8 +1055,8 @@ const streetStickers = computed(() => [
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  border-radius: 4px;
+  padding: 5px 11px;
+  border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink);
@@ -1041,6 +1066,21 @@ const streetStickers = computed(() => [
 
 .v2-pip-pill:hover {
   border-color: var(--accent);
+}
+
+.v2-pip-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.v2-pip-prompt {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--brand-text);
+  user-select: none;
 }
 
 .v2-pip-pill code {
@@ -1053,9 +1093,10 @@ const streetStickers = computed(() => [
 
 .v2-pip-state {
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--brand-text);
+  flex-shrink: 0;
 }
 
 /* Calm 3-Pillar Architectural Strip */
@@ -1205,6 +1246,11 @@ const streetStickers = computed(() => [
   display: block;
   font-size: 14px;
   font-weight: 600;
+}
+
+.v2-arch-title-short,
+.v2-bench-tab-short {
+  display: none;
 }
 
 .v2-arch-body {
@@ -1620,9 +1666,10 @@ const streetStickers = computed(() => [
 
 .flock-stage-grid {
   position: absolute;
-  inset: 0 0 110px 0;
+  inset: 0;
+  z-index: 0;
   pointer-events: none;
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .flock-stage-canvas {
@@ -1843,6 +1890,12 @@ const streetStickers = computed(() => [
   gap: 28px;
 }
 
+.v2-footer-brand img {
+  height: 28px;
+  width: auto;
+  display: block;
+}
+
 .v2-footer-tagline {
   margin: 12px 0 12px;
   font-size: 13px;
@@ -1890,40 +1943,49 @@ const streetStickers = computed(() => [
   color: var(--ink);
 }
 
-/* Responsive */
+/* Responsive: Unfolded Foldables & Tablets (720px–960px) keep 2-col side-by-side Hero */
 @media (max-width: 960px) {
-  .v2-hero-photo {
-    position: relative;
-    inset: auto;
-    height: 280px;
-    width: 100%;
-  }
-  .v2-hero-photo::after {
-    background: linear-gradient(0deg, var(--hero-fade) 0%, transparent 38%);
-  }
   .v2-hero-stage {
-    grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    min-height: clamp(340px, 50vh, 440px);
   }
   .v2-hero-copy {
-    padding: 24px 0 32px;
+    padding: 26px 0 30px;
   }
-  .v2-pillars-grid,
-  .v2-arch-tabs,
+  .v2-hero-h1 {
+    margin: 12px 0 12px;
+    font-size: clamp(36px, 5.2vw, 54px);
+  }
+  .v2-hero-sub {
+    margin: 0 0 20px;
+    font-size: 15.5px;
+    max-width: 36ch;
+  }
+  .v2-hero-note {
+    margin-top: 14px;
+  }
+  .v2-hero-img {
+    right: clamp(-14px, 1vw, 18px);
+    max-height: 410px;
+  }
+  .v2-hero-photo::after {
+    background: linear-gradient(
+      90deg,
+      var(--hero-fade) 0%,
+      color-mix(in srgb, var(--hero-fade) 96%, transparent) 46%,
+      color-mix(in srgb, var(--hero-fade) 20%, transparent) 62%,
+      transparent 74%
+    );
+  }
+  .v2-pillar {
+    padding: 14px 16px;
+  }
+  .v2-pillar:first-child { padding-left: 0; }
+  .v2-pillar:last-child { padding-right: 0; }
   .v2-arch-body,
   .v2-bench-body,
   .flock-telemetry-bar {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .v2-pillar {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 14px 0;
-  }
-  .v2-pillar:last-child { border-bottom: 0; }
-  .v2-arch-tab {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
   }
   .v2-arch-diagram,
   .v2-bench-story {
@@ -1939,34 +2001,469 @@ const streetStickers = computed(() => [
   .v2-footer-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .flock-stage-canvas { height: 280px; }
-  .flock-layer-w1 { --layer-h: 210px; transform: translateX(-200%); }
-  .flock-layer-w2 { --layer-h: 226px; transform: translateX(-124%); }
-  .flock-layer-chief { --layer-h: 248px; transform: translateX(-50%); }
-  .flock-layer-w3 { --layer-h: 226px; transform: translateX(24%); }
-  .flock-layer-w4 { --layer-h: 210px; transform: translateX(104%); }
-  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-200%) translateY(-6px) scale(1.03); }
-  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-124%) translateY(-6px) scale(1.03); }
+  .v2-footer-brand {
+    grid-column: 1 / -1;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .flock-stage-canvas { height: 268px; }
+  .flock-layer-w1 { --layer-h: 204px; transform: translateX(-196%); }
+  .flock-layer-w2 { --layer-h: 220px; transform: translateX(-122%); }
+  .flock-layer-chief { --layer-h: 242px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 220px; transform: translateX(22%); }
+  .flock-layer-w4 { --layer-h: 204px; transform: translateX(100%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-196%) translateY(-6px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-122%) translateY(-6px) scale(1.03); }
   .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-6px) scale(1.03); }
-  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(24%) translateY(-6px) scale(1.03); }
-  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(104%) translateY(-6px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(22%) translateY(-6px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(100%) translateY(-6px) scale(1.03); }
+}
+
+/* Portrait Phones & Folded Outer Screens (<= 719px): centered portrait stacked Hero */
+@media (max-width: 719px) {
+  .v2-hero-photo {
+    position: relative;
+    inset: auto;
+    max-width: none;
+    margin: 0;
+    height: 242px;
+    width: 100%;
+  }
+  .v2-hero-img.light-only {
+    left: 50%;
+    right: auto;
+    top: 0;
+    bottom: 0;
+    width: auto;
+    max-width: none;
+    max-height: none;
+    height: 100%;
+    object-fit: initial;
+    transform: translateX(-73%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
+  }
+  .v2-hero-img-dark {
+    left: 0;
+    right: 0;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    object-fit: contain;
+    object-position: center bottom;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .v2-hero-photo::after {
+    background: linear-gradient(
+      0deg,
+      var(--hero-fade) 0%,
+      color-mix(in srgb, var(--hero-fade) 72%, transparent) 16%,
+      transparent 40%
+    );
+  }
+  .v2-hero-stage {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+  .v2-hero-copy {
+    padding: 12px 0 26px;
+    max-width: 100%;
+  }
+  .v2-hero-sub {
+    max-width: 44ch;
+  }
+  .v2-pillars-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .v2-pillar {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 14px 0;
+  }
+  .v2-pillar:last-child { border-bottom: 0; }
 }
 
 @media (max-width: 640px) {
-  .v2-hero-photo { height: 240px; }
-  .flock-stage-canvas { height: 215px; }
-  .flock-layer-w1 { --layer-h: 152px; transform: translateX(-176%); }
-  .flock-layer-w2 { --layer-h: 166px; transform: translateX(-112%); }
-  .flock-layer-chief { --layer-h: 186px; transform: translateX(-50%); }
-  .flock-layer-w3 { --layer-h: 166px; transform: translateX(12%); }
-  .flock-layer-w4 { --layer-h: 152px; transform: translateX(80%); }
-  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-176%) translateY(-5px) scale(1.03); }
-  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-112%) translateY(-5px) scale(1.03); }
+  .v2-wrap {
+    padding: 0 16px;
+  }
+  .v2-band {
+    padding: 44px 0;
+  }
+  .v2-band-head {
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .v2-band-h2 {
+    font-size: clamp(23px, 6.6vw, 28px);
+    line-height: 1.15;
+  }
+  .v2-head-links {
+    gap: 14px;
+  }
+  .v2-kicker {
+    font-size: 12px;
+    letter-spacing: 0.06em;
+  }
+
+  /* Mobile Hero: centered chiaroscuro portrait + crisp full-width CTA ergonomics */
+  .v2-hero-photo {
+    height: 214px;
+  }
+  .v2-hero-stage {
+    padding: 0 16px;
+  }
+  .v2-hero-copy {
+    padding: 6px 0 24px;
+  }
+  .v2-hero-h1 {
+    margin: 10px 0 12px;
+    font-size: clamp(36px, 10.2vw, 46px);
+    line-height: 1.04;
+  }
+  .v2-hero-sub {
+    margin: 0 0 20px;
+    font-size: 15px;
+    line-height: 1.56;
+  }
+  .v2-hero-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .v2-btn-lg,
+  .v2-btn-outline {
+    width: 100%;
+    min-height: 46px;
+    justify-content: center;
+    padding: 10px 14px;
+    font-size: 14.5px;
+  }
+  .v2-hero-note {
+    margin-top: 12px;
+    gap: 6px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .v2-pip-pill {
+    width: 100%;
+    min-height: 42px;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+  }
+  .v2-pip-pill code {
+    font-size: 12.5px;
+  }
+  .v2-pip-state {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+  }
+  .v2-pillars-grid {
+    padding: 0 16px;
+  }
+  .v2-pillar {
+    padding: 14px 0;
+  }
+  .v2-pillar-title {
+    font-size: 14px;
+  }
+  .v2-pillar-title span {
+    font-size: 12px;
+  }
+  .v2-pillar-desc {
+    font-size: 13px;
+  }
+
+  /* Band 2: 1-row 3-segment tabs + vertical pipeline flow + key-value specs */
+  .v2-arch-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .v2-arch-tab {
+    padding: 10px 8px;
+    text-align: center;
+    border-right: 1px solid var(--border);
+    border-bottom: 2px solid transparent;
+    min-height: 52px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+  }
+  .v2-arch-tab:last-child {
+    border-right: 0;
+  }
+  .v2-arch-num {
+    font-size: 10px;
+    margin-bottom: 2px;
+  }
+  .v2-arch-title-full {
+    display: none;
+  }
+  .v2-arch-title-short {
+    display: block;
+    font-size: 12.5px;
+    line-height: 1.2;
+  }
+  .v2-arch-diagram {
+    padding: 16px;
+    gap: 14px;
+  }
+  .v2-arch-nodes {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .v2-arch-node {
+    flex: none;
+    width: 100%;
+    padding: 12px 14px;
+  }
+  .v2-arch-node-k {
+    font-size: 11px;
+  }
+  .v2-arch-node-v {
+    font-size: 14px;
+  }
+  .v2-arch-node-s {
+    font-size: 12px;
+  }
+  .v2-arch-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    font-size: 14px;
+    transform: rotate(90deg);
+  }
+  .v2-arch-specs {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding-top: 8px;
+  }
+  .v2-arch-specs > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .v2-arch-specs > div:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .v2-arch-spec-k {
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .v2-arch-spec-v {
+    margin-top: 0;
+    font-size: 12px;
+    text-align: right;
+  }
+  .v2-arch-code {
+    padding: 16px;
+    gap: 12px;
+  }
+  .v2-code-copy {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .v2-arch-pre {
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .v2-arch-code-foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  /* Band 3: 1-row 3-column benchmark scale tabs + readable facts */
+  .v2-bench-bar {
+    padding: 10px 12px;
+    gap: 8px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .v2-bench-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+  }
+  .v2-bench-tab {
+    padding: 8px 4px;
+    font-size: 12px;
+    text-align: center;
+    min-height: 36px;
+    white-space: nowrap;
+  }
+  .v2-bench-tab-full {
+    display: none;
+  }
+  .v2-bench-tab-short {
+    display: inline;
+  }
+  .v2-bench-method {
+    font-size: 10.5px;
+    text-align: center;
+    line-height: 1.35;
+  }
+  .v2-bench-story {
+    padding: 20px 16px;
+    gap: 16px;
+  }
+  .v2-bench-big {
+    font-size: 38px;
+  }
+  .v2-bench-copy {
+    font-size: 14px;
+    margin-top: 10px;
+  }
+  .v2-bench-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding-top: 10px;
+  }
+  .v2-bench-facts > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .v2-bench-facts > div:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .v2-bench-fact-k {
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .v2-bench-fact-v {
+    margin-top: 0;
+    font-size: 12px;
+    text-align: right;
+  }
+  .v2-bench-vis {
+    padding: 18px 16px 20px;
+    gap: 16px;
+  }
+  .v2-vis-head {
+    font-size: 12px;
+  }
+  .v2-bv-top {
+    font-size: 13px;
+    gap: 4px 8px;
+  }
+
+  /* Band 4: Execution Crew — zero overlap, swipeable dark telemetry chips */
+  .v2-wip-pill {
+    font-size: 11px;
+    white-space: normal;
+    line-height: 1.35;
+  }
+  .flock-stage-canvas {
+    height: 206px;
+  }
+  .flock-layer-w1 { --layer-h: 146px; transform: translateX(-166%); }
+  .flock-layer-w2 { --layer-h: 160px; transform: translateX(-106%); }
+  .flock-layer-chief { --layer-h: 180px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 160px; transform: translateX(6%); }
+  .flock-layer-w4 { --layer-h: 146px; transform: translateX(68%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-166%) translateY(-5px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-106%) translateY(-5px) scale(1.03); }
   .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-5px) scale(1.03); }
-  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(12%) translateY(-5px) scale(1.03); }
-  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(80%) translateY(-5px) scale(1.03); }
-  .v2-vinyl-sticker { height: 46px; }
-  .v2-footer-grid { grid-template-columns: minmax(0, 1fr); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(6%) translateY(-5px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(68%) translateY(-5px) scale(1.03); }
+  .flock-telemetry-bar {
+    padding: 14px;
+    gap: 12px;
+  }
+  .flock-telemetry-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 8px;
+    padding-bottom: 2px;
+  }
+  .flock-telemetry-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .flock-chip {
+    flex-shrink: 0;
+    min-height: 36px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .flock-chip-code {
+    font-size: 11.5px;
+  }
+  .flock-readout-head {
+    gap: 6px 8px;
+  }
+  .flock-readout-metric {
+    margin-left: 0;
+    width: 100%;
+    padding-left: 14px;
+    font-size: 11.5px;
+  }
+  .flock-readout-desc {
+    font-size: 13px;
+  }
+
+  /* Band 5: Sticker strip + compact 2-column footer */
+  .v2-footer {
+    padding: 32px 0 44px;
+  }
+  .v2-sticker-bar {
+    padding: 14px 16px;
+    justify-content: center;
+    text-align: center;
+    margin-bottom: 28px;
+    gap: 12px;
+  }
+  .v2-sticker-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    justify-items: center;
+    gap: 12px 16px;
+    width: 100%;
+  }
+  .v2-vinyl-sticker {
+    height: 46px;
+  }
+  .v2-footer-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px 16px;
+  }
+  .v2-footer-col a {
+    padding: 4px 0;
+    margin-bottom: 2px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 385px) {
+  .flock-layer-w1 { --layer-h: 138px; transform: translateX(-158%); }
+  .flock-layer-w2 { --layer-h: 152px; transform: translateX(-102%); }
+  .flock-layer-chief { --layer-h: 172px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 152px; transform: translateX(2%); }
+  .flock-layer-w4 { --layer-h: 138px; transform: translateX(62%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-158%) translateY(-5px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-102%) translateY(-5px) scale(1.03); }
+  .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-5px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(2%) translateY(-5px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(62%) translateY(-5px) scale(1.03); }
 }
 
 @media (prefers-reduced-motion: reduce) {
