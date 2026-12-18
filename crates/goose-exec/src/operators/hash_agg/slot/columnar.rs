@@ -42,6 +42,16 @@ impl ColumnarAccs {
         Self::with_columns(specs, TypedAccCol::new)
     }
 
+    pub(in crate::operators::hash_agg) fn new_global(specs: Arc<Vec<AggSpec>>) -> Self {
+        Self::with_columns(specs, |spec| {
+            if spec.distinct && spec.func == AggFunc::Count {
+                TypedAccCol::Distinct(DistinctCounts::global(&spec.input_type))
+            } else {
+                TypedAccCol::new(spec)
+            }
+        })
+    }
+
     pub(in crate::operators::hash_agg) fn grouped(specs: Arc<Vec<AggSpec>>) -> Self {
         Self::with_columns(specs, |spec| {
             if spec.distinct && spec.func == AggFunc::Count {
@@ -80,6 +90,75 @@ impl ColumnarAccs {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
             dst_col.merge_entry_from(dst_gid, src_col, src_gid);
         }
+    }
+
+    #[inline]
+    pub fn merge_group_take(&mut self, dst_gid: usize, src: &mut ColumnarAccs, src_gid: usize) {
+        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter_mut()) {
+            dst_col.merge_entry_take(dst_gid, src_col, src_gid);
+        }
+    }
+
+    /// Merges per-driver global (single-group) accumulators, finalizing each
+    /// `COUNT(DISTINCT)` column in parallel across radix partitions.
+    pub(in crate::operators::hash_agg) fn merge_global_parallel(
+        mut drivers: Vec<ColumnarAccs>,
+        specs: Arc<Vec<AggSpec>>,
+        num_drivers: usize,
+    ) -> exn::Result<ColumnarAccs, ExecError> {
+        if drivers.is_empty() {
+            let mut empty = Self::new_global(specs);
+            empty.push_group();
+            return Ok(empty);
+        }
+        let has_distinct = specs
+            .iter()
+            .any(|s| s.distinct && s.func == AggFunc::Count);
+        if !has_distinct {
+            let mut iter = drivers.into_iter();
+            let mut merged = iter.next().expect("non-empty drivers");
+            for mut accs in iter {
+                merged.merge_group_take(0, &mut accs, 0);
+            }
+            return Ok(merged);
+        }
+        let num_cols = specs.len();
+        let mut per_col: Vec<Vec<TypedAccCol>> = (0..num_cols)
+            .map(|_| Vec::with_capacity(drivers.len()))
+            .collect();
+        for drv in drivers.drain(..) {
+            for (c, col) in drv.cols.into_iter().enumerate() {
+                per_col[c].push(col);
+            }
+        }
+        let mut merged_cols = Vec::with_capacity(num_cols);
+        for col_states in per_col {
+            if matches!(col_states.first(), Some(TypedAccCol::Distinct(_))) {
+                let distincts: Vec<DistinctCounts> = col_states
+                    .into_iter()
+                    .map(|c| match c {
+                        TypedAccCol::Distinct(d) => d,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                merged_cols.push(TypedAccCol::Distinct(
+                    DistinctCounts::finalize_global_parallel(distincts, num_drivers)?,
+                ));
+            } else {
+                let mut iter = col_states.into_iter();
+                let mut base = iter.next().expect("non-empty driver columns");
+                for mut other in iter {
+                    base.merge_entry_take(0, &mut other, 0);
+                }
+                merged_cols.push(base);
+            }
+        }
+        let decimal_pairs = crate::operators::hash_agg::filtered::decimal_pairs(&specs);
+        Ok(Self {
+            cols: merged_cols,
+            specs,
+            decimal_pairs,
+        })
     }
 
     /// Partial state columns are either flat or constant for the input batch.

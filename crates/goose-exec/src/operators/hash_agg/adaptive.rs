@@ -391,6 +391,25 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             return Ok(vec![]);
         }
         if !states.iter().any(Self::is_partitioned) {
+            if num_drivers > 1 && spill.is_none() && exec.has_distinct_count() {
+                let local_tables: Vec<AggHashTable<K>> = states
+                    .into_iter()
+                    .filter_map(|s| match s {
+                        Self::Local { table, .. } if table.num_groups > 0 => Some(table),
+                        _ => None,
+                    })
+                    .collect();
+                if local_tables.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return finalize_few_partitions_parallel_distinct(
+                    vec![local_tables],
+                    exec,
+                    num_drivers,
+                    batch_size,
+                    sink,
+                );
+            }
             let mut states: Vec<_> = states
                 .into_iter()
                 .map(|s| {
@@ -455,6 +474,19 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             }
         }
         let tasks: Vec<_> = per_part.into_iter().filter(|v| !v.is_empty()).collect();
+        if num_drivers > 1
+            && spill.is_none()
+            && exec.has_distinct_count()
+            && tasks.len() < num_drivers
+        {
+            return finalize_few_partitions_parallel_distinct(
+                tasks,
+                exec,
+                num_drivers,
+                batch_size,
+                sink,
+            );
+        }
         run_partition_merge_tasks(tasks, num_drivers, |mut tbls| {
             let mut base = take_largest(&mut tbls, |table| table.num_groups).unwrap();
             let mut charge = MemoryReservation::new(pool.cloned(), "HashAggMergeSlots");
@@ -483,6 +515,107 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             base.emit_final_batches(&exec.output_schema, &exec.mode, batch_size, sink)
         })
     }
+}
+
+/// Merges a small number of non-empty hash-aggregation partitions (fewer than
+/// `num_drivers`) by flattening all large per-group `COUNT(DISTINCT)` set unions
+/// across 256 radix buckets into a single parallel worker pool pass.
+fn finalize_few_partitions_parallel_distinct<K: GroupKeyStore>(
+    tasks: Vec<Vec<AggHashTable<K>>>,
+    exec: &HashAggExec,
+    num_drivers: usize,
+    batch_size: usize,
+    sink: Option<super::FinalGroupSink<'_>>,
+) -> exn::Result<Vec<RowVector>, ExecError> {
+    use super::count_distinct::DISTINCT_RADIX_PARTS;
+    use super::count_distinct::DistinctCounts;
+    use super::count_distinct::FlatIntSet;
+    use super::count_distinct::GroupKeys;
+    use super::count_distinct::RadixIntDistinct;
+    use super::slot::TypedAccCol;
+
+    let pool = exec.memory_pool.as_ref();
+    let mut deferred: goose_ir::hash::TableMap<(usize, usize, usize), Vec<GroupKeys>> =
+        goose_ir::hash::TableMap::default();
+    let mut bases: Vec<AggHashTable<K>> = Vec::with_capacity(tasks.len());
+    for (part_idx, mut tbls) in tasks.into_iter().enumerate() {
+        let mut base = take_largest(&mut tbls, |table| table.num_groups).unwrap();
+        let mut charge = MemoryReservation::new(pool.cloned(), "HashAggMergeSlots");
+        for mut other in tbls {
+            base.merge_from_defer_distinct(&mut other, part_idx, &mut deferred, &mut charge)?;
+        }
+        // Ensure any single-driver Radix group also finalizes in parallel across cores.
+        for (col_idx, col) in base.accs.cols.iter().enumerate() {
+            if let TypedAccCol::Distinct(DistinctCounts::GroupedIntegers(g)) = col {
+                for (gid, entry) in g.groups.iter().enumerate() {
+                    if matches!(entry, GroupKeys::Large(_)) {
+                        deferred.entry((part_idx, gid, col_idx)).or_default();
+                    }
+                }
+            }
+        }
+        bases.push(base);
+    }
+
+    if !deferred.is_empty() {
+        let mut items: Vec<(usize, usize, usize)> = Vec::with_capacity(deferred.len());
+        let mut work: Vec<(usize, Vec<Vec<i64>>, Vec<FlatIntSet<i64>>)> = Vec::new();
+        for ((part_idx, gid, col_idx), mut donor_keys) in deferred {
+            let item_idx = items.len();
+            items.push((part_idx, gid, col_idx));
+            if let TypedAccCol::Distinct(DistinctCounts::GroupedIntegers(g)) =
+                &mut bases[part_idx].accs.cols[col_idx]
+            {
+                let base_entry = g.take_group(gid);
+                if !base_entry.is_empty() {
+                    donor_keys.push(base_entry);
+                }
+            }
+            let mut per_part_raw: Vec<Vec<Vec<i64>>> =
+                (0..DISTINCT_RADIX_PARTS).map(|_| Vec::new()).collect();
+            let mut per_part_sets: Vec<Vec<FlatIntSet<i64>>> =
+                (0..DISTINCT_RADIX_PARTS).map(|_| Vec::new()).collect();
+            for entry in donor_keys {
+                entry
+                    .into_radix_distinct()
+                    .scatter_into_buckets(&mut per_part_raw, &mut per_part_sets);
+            }
+            for (raw, sets) in per_part_raw.into_iter().zip(per_part_sets) {
+                if !raw.is_empty() || !sets.is_empty() {
+                    work.push((item_idx, raw, sets));
+                }
+            }
+        }
+
+        let partials = run_partition_merge_tasks(work, num_drivers, |(item_idx, raw, sets)| {
+            Ok(vec![(
+                item_idx,
+                RadixIntDistinct::dedup_radix_partition(raw, sets),
+            )])
+        })?;
+        let mut totals = vec![0usize; items.len()];
+        for (item_idx, count) in partials {
+            totals[item_idx] += count;
+        }
+        for ((part_idx, gid, col_idx), total) in items.into_iter().zip(totals) {
+            if let TypedAccCol::Distinct(DistinctCounts::GroupedIntegers(g)) =
+                &mut bases[part_idx].accs.cols[col_idx]
+            {
+                g.set_finalized(gid, total);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for base in bases {
+        out.extend(base.emit_final_batches(
+            &exec.output_schema,
+            &exec.mode,
+            batch_size,
+            sink,
+        )?);
+    }
+    Ok(out)
 }
 
 pub(in crate::operators) fn estimate_remaining_groups(

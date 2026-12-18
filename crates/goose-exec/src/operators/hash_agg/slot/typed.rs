@@ -491,6 +491,15 @@ impl TypedAccCol {
     }
 
     #[inline]
+    pub fn merge_entry_take(&mut self, dst: usize, src_col: &mut TypedAccCol, src: usize) {
+        if let (Self::Distinct(a), Self::Distinct(b)) = (&mut *self, &mut *src_col) {
+            a.merge_take(dst, b, src);
+            return;
+        }
+        self.merge_entry_from(dst, src_col, src);
+    }
+
+    #[inline]
     pub fn add_scalar_at(&mut self, gid: usize, sv: &ScalarValue) {
         if sv.is_null() {
             return;

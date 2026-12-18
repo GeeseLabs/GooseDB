@@ -412,7 +412,96 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 &ctx,
             );
             self.accs
-                .merge_group_from(t_gid as usize, &other.accs, o_gid);
+                .merge_group_take(t_gid as usize, &mut other.accs, o_gid);
+        }
+        self.keys
+            .finish_merge(before, self.num_groups, &other.keys, ctx);
+        Ok(())
+    }
+
+    /// Merges `other` into `self` while deferring large grouped `COUNT(DISTINCT)`
+    /// sets into `deferred` for a single flat parallel radix pass across all groups.
+    pub(super) fn merge_from_defer_distinct(
+        &mut self,
+        other: &mut Self,
+        part_idx: usize,
+        deferred: &mut goose_ir::hash::TableMap<
+            (usize, usize, usize),
+            Vec<super::count_distinct::GroupKeys>,
+        >,
+        retained: &mut crate::memory_pool::MemoryReservation,
+    ) -> exn::Result<(), crate::error::ExecError> {
+        use super::count_distinct::DistinctCounts;
+        use super::count_distinct::GroupKeys;
+        use super::slot::TypedAccCol;
+
+        self.check_group_capacity(other.num_groups)?;
+        let before = self.num_groups;
+        let extra = other.num_groups.min(self.num_groups.max(64) / 2);
+        let ctx = self
+            .keys
+            .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
+        if retained.pool().is_some() {
+            if self.needs_slots(other.num_groups) {
+                let misses = (0..other.num_groups)
+                    .filter(|&gid| {
+                        if other.keys.null_group() == Some(gid as u32) {
+                            return false;
+                        }
+                        let hash = other.keys.hash_at(&other.hashes, gid);
+                        !self.contains_key(hash, |group| {
+                            self.keys.eq_stored(group, &other.keys, gid, &ctx)
+                        })
+                    })
+                    .count();
+                if let Err(error) = self.admit_groups(misses, retained) {
+                    self.keys.finish_merge(before, before, &other.keys, ctx);
+                    return Err(error);
+                }
+            }
+            self.reserve_payload(extra);
+        } else {
+            self.reserve_for_additional(extra);
+        }
+        for o_gid in 0..other.num_groups {
+            let t_gid = self.find_or_insert_stored(
+                &other.keys,
+                o_gid,
+                other.keys.hash_at(&other.hashes, o_gid),
+                &ctx,
+            ) as usize;
+            for (col_idx, (dst_col, src_col)) in self
+                .accs
+                .cols
+                .iter_mut()
+                .zip(other.accs.cols.iter_mut())
+                .enumerate()
+            {
+                if let (
+                    TypedAccCol::Distinct(DistinctCounts::GroupedIntegers(a)),
+                    TypedAccCol::Distinct(DistinctCounts::GroupedIntegers(b)),
+                ) = (&mut *dst_col, &mut *src_col)
+                {
+                    let key = (part_idx, t_gid, col_idx);
+                    let defer = deferred.contains_key(&key)
+                        || matches!(a.groups[t_gid], GroupKeys::Large(_))
+                        || matches!(b.groups[o_gid], GroupKeys::Large(_))
+                        || a.groups[t_gid]
+                            .estimated_work()
+                            .saturating_add(b.groups[o_gid].estimated_work())
+                            >= 4_096;
+                    if defer {
+                        let taken = b.take_group(o_gid);
+                        if !taken.is_empty() {
+                            deferred.entry(key).or_default().push(taken);
+                        }
+                    } else {
+                        a.merge_take(t_gid, b, o_gid);
+                    }
+                } else {
+                    dst_col.merge_entry_take(t_gid, src_col, o_gid);
+                }
+            }
         }
         self.keys
             .finish_merge(before, self.num_groups, &other.keys, ctx);
@@ -464,7 +553,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
             parts[d]
                 .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+                .merge_group_take(t_gid as usize, &mut self.accs, o_gid);
         }
         buckets.into_iter().zip(parts).collect()
     }
@@ -488,7 +577,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
             parts[p]
                 .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+                .merge_group_take(t_gid as usize, &mut self.accs, o_gid);
         }
         parts
     }
@@ -532,7 +621,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
             parts[sub]
                 .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+                .merge_group_take(t_gid as usize, &mut self.accs, o_gid);
         }
         parts
     }

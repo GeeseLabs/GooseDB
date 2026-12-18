@@ -891,9 +891,15 @@ impl HashAggExec {
             .next_power_of_two()
     }
 
+    pub(super) fn has_distinct_count(&self) -> bool {
+        self.agg_specs
+            .iter()
+            .any(|s| s.distinct && s.func == AggFunc::Count)
+    }
+
     pub fn new_driver_state(&self) -> DriverAggState {
         if self.group_exprs.is_empty() {
-            let mut accs = ColumnarAccs::new(Arc::clone(&self.agg_specs));
+            let mut accs = ColumnarAccs::new_global(Arc::clone(&self.agg_specs));
             accs.push_group();
             return DriverAggState::Global {
                 accs,
@@ -2031,14 +2037,20 @@ impl HashAggExec {
         spill: Option<&super::spill::AggSpillCoordinator>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         if self.group_exprs.is_empty() {
-            let mut merged = ColumnarAccs::new(Arc::clone(&self.agg_specs));
-            merged.push_group();
-            for st in driver_states {
-                let DriverAggState::Global { accs, .. } = st else {
-                    unreachable!()
-                };
-                merged.merge_group_from(0, &accs, 0);
-            }
+            let driver_accs: Vec<ColumnarAccs> = driver_states
+                .into_iter()
+                .map(|st| {
+                    let DriverAggState::Global { accs, .. } = st else {
+                        unreachable!()
+                    };
+                    accs
+                })
+                .collect();
+            let merged = ColumnarAccs::merge_global_parallel(
+                driver_accs,
+                Arc::clone(&self.agg_specs),
+                num_drivers,
+            )?;
             let cols = merged.emit_columns(0, 1, self.mode.clone())?;
             let batch = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;

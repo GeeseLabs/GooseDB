@@ -149,9 +149,13 @@ impl TypedAccCol {
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
-                if !c.value().is_null() {
-                    for _ in 0..active_count {
+                if !c.value().is_null() && active_count > 0 {
+                    if matches!(self, Self::Distinct(_)) {
                         self.add_scalar_at(0, c.value());
+                    } else {
+                        for _ in 0..active_count {
+                            self.add_scalar_at(0, c.value());
+                        }
                     }
                 }
                 return;
@@ -171,11 +175,7 @@ impl TypedAccCol {
             return;
         }
         if let Self::Distinct(col) = self {
-            if active_rows.is_empty() {
-                col.update(flat, (0..active_count).map(|r| (0, r)));
-            } else {
-                col.update(flat, active_rows.iter().map(|&r| (0, r)));
-            }
+            col.update_global(flat, active_count, active_rows);
             return;
         }
         if let Self::Numeric(col) = self {
