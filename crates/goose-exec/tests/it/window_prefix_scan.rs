@@ -108,12 +108,13 @@ fn cases() -> Vec<String> {
     sql
 }
 
-/// Shuffled keys over at least the parallel radix threshold. `s` puts 257 small
-/// keys in one radix bucket whose minimum and maximum share their low byte.
+/// Shuffled keys over at least the parallel radix threshold. `s` puts about 2,570
+/// rows with keys 0..=256 in one radix bucket: more than the comparison-sort cutoff,
+/// with a minimum and maximum that share their low byte.
 fn shuffled_cases() -> Vec<String> {
     let t = "SELECT value AS v,
                     (value * 7919) % 40009 AS u,
-                    CASE WHEN (value * 7919) % 40009 <= 256 THEN (value * 7919) % 40009
+                    CASE WHEN (value * 7919) % 40009 <= 2570 THEN (value * 7919) % 40009 % 257
                          ELSE 100258 + (value * 7919) % 19743 END AS s,
                     (value * 7919) % 40009 - 20000 AS x
              FROM generate_series(1, 40008) t(value)";
