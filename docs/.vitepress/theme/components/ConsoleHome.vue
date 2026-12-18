@@ -33,35 +33,35 @@ const heroPillars = computed(() =>
     ? [
         {
           num: '01',
-          title: '进程内与工作台',
-          desc: '嵌入 Python、Rust、C11，或用 goose ui 启动本地控制台。',
+          title: '随处运行 SQL',
+          desc: '嵌入 Python、Rust、C11，或用 goose ui 启动本地工作台。',
         },
         {
           num: '02',
           title: '零目录 Iceberg v3',
-          desc: 'S3 条件写直连对象存储，无需目录服务。',
+          desc: 'S3 条件写直查直写 Parquet 与 Iceberg，无需目录服务。',
         },
         {
           num: '03',
           title: '有界内存与弹性扩展',
-          desc: '硬内存上限自动 LZ4 落盘，无缝扩至无状态集群。',
+          desc: '硬内存上限自动 LZ4 落盘，无缝扩至无状态鹅群。',
         },
       ]
     : [
         {
           num: '01',
-          title: 'Embedded & Local UI',
-          desc: 'Python, Rust, C11, or zero-setup goose ui.',
+          title: 'SQL Everywhere',
+          desc: 'Python, Rust, C11, CLI, or zero-setup goose ui.',
         },
         {
           num: '02',
           title: 'Zero-Catalog Iceberg',
-          desc: 'Direct S3 conditional writes. No metastore.',
+          desc: 'Query & write Parquet and Iceberg straight on S3.',
         },
         {
           num: '03',
           title: 'Bounded & Elastic',
-          desc: 'Hard memory caps with LZ4 spill, or scale out.',
+          desc: 'Hard memory caps with LZ4 spill, or scale to a flock.',
         },
       ],
 )
@@ -509,17 +509,17 @@ const streetStickers = computed(() => [
           </span>
           <h1 id="home-heading" class="v2-hero-h1">
             <template v-if="isZh">
-              从一只鹅，<br />到一群鹅<span class="v2-accent-dot">。</span>
+              极速分析 SQL，<br />直查开放数据<span class="v2-accent-dot">。</span>
             </template>
             <template v-else>
-              From one goose<br />to a flock<span class="v2-accent-dot">.</span>
+              Fast SQL for<br />open data<span class="v2-accent-dot">.</span>
             </template>
           </h1>
           <p class="v2-hero-sub">
             {{
               isZh
-                ? '单机进程内直查 Parquet 与 Iceberg，同一条 SQL 无缝扩至无状态集群。'
-                : 'Query Parquet & Iceberg in-process, or run the same SQL on stateless workers.'
+                ? '单机进程内直查 Parquet 与 Iceberg，同一条 SQL 无缝扩至无状态鹅群。'
+                : 'Query Parquet & Iceberg in-process, or run the same SQL across a stateless flock.'
             }}
           </p>
           <div class="v2-hero-actions">
@@ -728,10 +728,10 @@ const streetStickers = computed(() => [
         <div class="v2-band-head">
           <div>
             <span class="v2-kicker">
-              {{ isZh ? '03 · 执行鹅群' : '03 · EXECUTION CREW' }}
+              {{ isZh ? '03 · 弹性鹅群 · 分布式执行' : '03 · ELASTIC FLOCK · SCALE-OUT' }}
             </span>
             <h2 id="flock-crew-heading" class="v2-band-h2">
-              {{ isZh ? '五只工兵鹅，撑起分布式执行。' : 'Five specialists per stage.' }}
+              {{ isZh ? '从一只鹅，到一群鹅。' : 'From one goose to a flock.' }}
             </h2>
           </div>
           <span class="v2-wip-pill">

@@ -1,8 +1,8 @@
 ---
 layout: page
 sidebar: false
-title: GooseDB — One Engine to Run Them All
-description: One engine to run them all — from a single goose to a flock. Open-source Rust SQL engine for Parquet and Iceberg.
+title: GooseDB — Fast Analytical SQL for Open Data
+description: Fast open-source Rust SQL engine for Parquet and Apache Iceberg — run in-process on a laptop or scale the same SQL across a stateless flock.
 ---
 
 <script setup>
