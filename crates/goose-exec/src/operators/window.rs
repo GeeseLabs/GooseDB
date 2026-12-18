@@ -39,6 +39,7 @@ pub use spill::execute_stream_filtered;
 use super::ordering::comparator;
 use super::ordering::concat_batches;
 use crate::config::ExecutionConfig;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -775,7 +776,8 @@ fn apply_post_filter(
                 .min(result.len());
             let num_chunks = eff.saturating_mul(4).min(result.len()).max(1);
             let chunk_size = result.len().div_ceil(num_chunks);
-            let mut chunks: Vec<parking_lot::Mutex<Vec<RowVector>>> = Vec::with_capacity(num_chunks);
+            let mut chunks: Vec<parking_lot::Mutex<Vec<RowVector>>> =
+                Vec::with_capacity(num_chunks);
             let mut iter = result.into_iter();
             loop {
                 let piece: Vec<RowVector> = iter.by_ref().take(chunk_size).collect();
@@ -922,15 +924,18 @@ fn execute_charged(
         {
             return apply_post_filter(result, post_filter, workers, check_cancelled);
         }
-        if let Some(result) = ordered_prefix::try_execute_ordered_batches(
-            src,
-            input,
-            exprs,
-            schema,
-            workers,
-            reservation,
-            check_cancelled,
-        )? {
+        if config.fast_paths.enabled(FastPath::WindowPrefixScan)
+            && let Some(result) = ordered_prefix::try_execute_ordered_batches(
+                src,
+                input,
+                exprs,
+                schema,
+                workers,
+                reservation,
+                check_cancelled,
+            )?
+        {
+            config.fast_paths.record(FastPath::WindowPrefixScan);
             return apply_post_filter(result, post_filter, workers, check_cancelled);
         }
     }
@@ -1555,16 +1560,16 @@ fn execute_charged(
     });
     let schema = Arc::new(schema.clone());
     let packed = PackedOrder::try_new(&ordering, &first.order_by);
-    let prefix_specs: Option<Vec<ordered_prefix::PrefixSpec>> = limit
-        .is_none()
-        .then(|| {
-            prepared
-                .iter()
-                .zip(fields)
-                .map(|(w, f)| ordered_prefix::PrefixSpec::from_prepared(w, &f.data_type))
-                .collect::<Option<Vec<_>>>()
-        })
-        .flatten();
+    let prefix_specs: Option<Vec<ordered_prefix::PrefixSpec>> = (limit.is_none()
+        && config.fast_paths.enabled(FastPath::WindowPrefixScan))
+    .then(|| {
+        prepared
+            .iter()
+            .zip(fields)
+            .map(|(w, f)| ordered_prefix::PrefixSpec::from_prepared(w, &f.data_type))
+            .collect::<Option<Vec<_>>>()
+    })
+    .flatten();
     let process_shard = |i: usize, shard_workers: usize| -> exn::Result<_, ExecError> {
         let rows: Vec<u32> = if keys.is_empty() {
             (0..n as u32).collect()
@@ -1602,6 +1607,7 @@ fn execute_charged(
                 && !first.order_by.is_empty()
                 && let (Some(specs), Some(order)) = (prefix_specs.as_deref(), packed.as_ref())
             {
+                config.fast_paths.record(FastPath::WindowPrefixScan);
                 let scratch_factor = if shard_workers > 1 { 2 } else { 1 };
                 match order {
                     PackedOrder::One(c0) => {
@@ -1795,6 +1801,7 @@ fn execute_charged(
 /// Order-preserving fixed-width column encoder for cache-local window partition sorting.
 /// Only constructed for non-null fixed-width columns so each row encodes directly into a `u64`
 /// matching the exact canonical SQL ordering (`OrderedF32`/`OrderedF64` for floats).
+#[derive(Clone, Copy)]
 pub enum PackedCol<'a> {
     Int8(&'a [i8], bool),
     Int16(&'a [i16], bool),

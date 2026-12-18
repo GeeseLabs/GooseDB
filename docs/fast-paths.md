@@ -94,6 +94,12 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | `join-scalar-constant` | `crates/goose-exec/src/engine.rs:760`<br>`crates/goose-exec/src/operators/subquery_join.rs:454` | An uncorrelated fixed-width scalar subquery. | The per-row subquery join loop. | Observed: TPC-H Q15, Q22. SF5 Parquet: TPC-H Q15, Q22; 6 TPC-DS queries. |
 | `join-in-membership-index` | `crates/goose-exec/src/operators/subquery_join.rs:394` | An `IN` mark join without a fallible residual. | Per-row equality over the subquery domain. | SF5 Parquet: TPC-DS DS45. |
 
+### Windows
+
+| Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
+| --- | --- | --- | --- | --- |
+| `window-prefix-scan` | `crates/goose-exec/src/operators/window.rs:927,1564` | Unbounded `SUM`, `COUNT` or `AVG` windows ending at the current row over one or two fixed-width ordering keys. Input batches that are already ordered and non-overlapping skip the sort. | Sort row indices, materialize peer ranges and evaluate each frame. | Not yet measured. |
+
 ## Paths without a switch
 
 | Path | Selection point | Reason |

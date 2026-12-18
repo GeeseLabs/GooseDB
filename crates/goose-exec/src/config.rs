@@ -111,6 +111,9 @@ fast_paths! {
     JoinScalarConstant => "join-scalar-constant",
     /// `IN` mark join keeps a second lookup over full keys and NULL rows.
     JoinInMembershipIndex => "join-in-membership-index",
+    /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
+    /// already ordered input batches or radix-sorted packed keys.
+    WindowPrefixScan => "window-prefix-scan",
 }
 
 const FAST_PATH_COUNT: usize = FastPath::ALL.len();

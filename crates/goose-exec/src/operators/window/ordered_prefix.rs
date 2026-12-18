@@ -15,14 +15,13 @@
 //! Fast paths for ordered prefix-scan window aggregates and packed partition sorting.
 //!
 //! 1. **Batch-ordered prefix scan**: when input batches are already locally ordered and
-//!    non-overlapping on the single `ORDER BY` key, skips full row sorting, batch
-//!    concatenation, peer vector materialization, and input payload gathers, computing
-//!    exact prefix aggregates in two parallel passes directly over the ordered batches.
-//! 2. **Parallel radix sort + packed prefix scan**: when input is unsorted, builds
-//!    packed `(u64, u32)` sort keys in parallel, checks for pre-sorted runs, uses an
-//!    adaptive-shift parallel MSD + per-bucket LSD radix sort, and evaluates prefix
-//!    aggregates directly over the sorted packed slice without materializing a
-//!    `Vec<Range<usize>>` peer list.
+//!    non-overlapping on the single `ORDER BY` key, skips full row sorting, batch concatenation,
+//!    peer vector materialization, and input payload gathers, computing exact prefix aggregates in
+//!    two parallel passes directly over the ordered batches.
+//! 2. **Parallel radix sort and packed prefix scan**: when input is unsorted, builds packed `(u64,
+//!    u32)` sort keys in parallel, checks for pre-sorted runs, sorts with a parallel MSD pass and a
+//!    per-bucket LSD radix sort, and evaluates prefix aggregates directly over the sorted packed
+//!    slice without materializing a `Vec<Range<usize>>` peer list.
 
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -30,7 +29,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrameBound as Bound;
@@ -52,6 +50,9 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::WideDecimal;
 use crate::pool::MorselThreadPool;
+
+/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
+type PackedSlot = MaybeUninit<(u64, u32)>;
 
 const PARALLEL_PREFIX_MIN_ROWS: usize = 32_768;
 const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
@@ -796,10 +797,6 @@ struct BatchMeta {
 
 /// Attempts to evaluate an unpartitioned ordered prefix-aggregate window stage directly over
 /// locally sorted, non-overlapping input batches without sorting rows or copying input columns.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches unordered::decimal_window signature for fast-path dispatch in WindowExec"
-)]
 pub(super) fn try_execute_ordered_batches(
     batches: &[RowVector],
     input: &Schema,
@@ -1248,7 +1245,7 @@ pub(super) fn build_packed_one(
     let chunk_size = n.div_ceil(eff);
     let num_chunks = n.div_ceil(chunk_size);
     let mut rem = &mut buf.spare_capacity_mut()[..n];
-    let mut dst_chunks: Vec<Mutex<&mut [MaybeUninit<(u64, u32)>]>> = Vec::with_capacity(num_chunks);
+    let mut dst_chunks: Vec<Mutex<&mut [PackedSlot]>> = Vec::with_capacity(num_chunks);
     for ci in 0..num_chunks {
         let len = chunk_size.min(n - ci * chunk_size);
         let (head, tail) = rem.split_at_mut(len);
@@ -1390,7 +1387,7 @@ pub(super) fn radix_sort_packed(
     }
     let eff = MorselThreadPool::effective_workers(n, 32, workers);
     if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS || !rows_ascending || min_key == max_key {
-        super::ordering::sort_row_indices(&mut packed, workers, |a, b| a.cmp(b));
+        crate::operators::ordering::sort_row_indices(&mut packed, workers, |a, b| a.cmp(b));
         return packed;
     }
 
@@ -1423,8 +1420,9 @@ pub(super) fn radix_sort_packed(
     let mut spare: Vec<(u64, u32)> = Vec::with_capacity(n);
     {
         let mut rem = &mut spare.spare_capacity_mut()[..n];
-        let mut chunk_targets: Vec<Vec<&mut [MaybeUninit<(u64, u32)>]>> =
-            (0..active_chunks).map(|_| Vec::with_capacity(256)).collect();
+        let mut chunk_targets: Vec<Vec<&mut [PackedSlot]>> = (0..active_chunks)
+            .map(|_| Vec::with_capacity(256))
+            .collect();
         for b in 0..256 {
             let (mut b_rem, rest) = rem.split_at_mut(bucket_lens[b]);
             rem = rest;
@@ -1435,7 +1433,7 @@ pub(super) fn radix_sort_packed(
                 b_rem = tail;
             }
         }
-        let target_locks: Vec<Mutex<Vec<&mut [MaybeUninit<(u64, u32)>]>>> =
+        let target_locks: Vec<Mutex<Vec<&mut [PackedSlot]>>> =
             chunk_targets.into_iter().map(Mutex::new).collect();
         pool.scope(active_chunks, &|ci| {
             let start = ci * chunk_size;
@@ -1481,7 +1479,7 @@ pub(super) fn radix_sort_packed(
     }
     drop(normal);
     for bucket in heavy {
-        super::ordering::sort_row_indices(bucket, workers, |a, b| a.cmp(b));
+        crate::operators::ordering::sort_row_indices(bucket, workers, |a, b| a.cmp(b));
     }
     spare
 }
@@ -1545,8 +1543,8 @@ pub(super) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
                 }
             };
             if !spec.is_range {
-                for i in 0..m {
-                    reader.add_float(&mut sum, &mut count, packed[i].1 as usize);
+                for (i, &(_, row)) in packed[..m].iter().enumerate() {
+                    reader.add_float(&mut sum, &mut count, row as usize);
                     emit(i, i + 1, sum, count);
                 }
             } else {
@@ -1689,7 +1687,7 @@ pub(super) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
                                 trailing_extra[ci],
                                 dst,
                             )?;
-                            Ok(None)
+                            Ok::<_, exn::Exn<ExecError>>(None)
                         }
                     );
                 } else {
