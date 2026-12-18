@@ -573,8 +573,8 @@ export function App() {
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <button
-              className="icon-btn lg:hidden"
-              onClick={() => setMobileNavOpen(true)}
+              className="icon-btn mobile-nav-trigger" aria-controls="sidebar" aria-expanded={mobileNavOpen}
+              onClick={() => { setSidebarCollapsed(false); setMobileNavOpen(true); }}
               aria-label="Open navigation"
             >
               <Menu size={16} />
@@ -609,7 +609,7 @@ export function App() {
                   />
                   {workerCount > 0 ? (
                     <span>
-                      FLOCK · {cluster.autoscaler?.healthy_workers ?? workerCount}/{workerCount}W
+                      {workerCount} {workerCount === 1 ? "worker" : "workers"}
                     </span>
                   ) : (
                     <span>

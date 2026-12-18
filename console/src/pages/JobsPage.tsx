@@ -1,7 +1,14 @@
+import { jobHistory } from "../lib/jobHistory";
 import { Download, Square } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { FragmentAttemptsTable, HighlightedSql, PlansTabs, ProfileDag, RboTraceView } from "../components/ProfileDag";
+import {
+  FragmentAttemptsTable,
+  HighlightedSql,
+  PlansTabs,
+  ProfileDag,
+  RboTraceView,
+} from "../components/ProfileDag";
 import { downloadBlob, fmtBytes, fmtMs, fmtNum, formatCell, statePillTone } from "../lib/format";
 import { formatErrorGuidance } from "../lib/posture";
 import type { JobRecord, ResultChunkResponse, SandboxPosture } from "../types";
@@ -56,44 +63,33 @@ export function JobsPage({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return jobs.filter((j) => {
-      if (stateFilter !== "ALL" && j.state.toUpperCase() !== stateFilter) return false;
-      if (!q) return true;
-      return j.sql.toLowerCase().includes(q) || String(j.job_id).includes(q);
-    });
-  }, [jobs, stateFilter, search]);
-
-  const activeJob = useMemo(() => {
-    if (selectedJobId != null) {
-      const found = jobs.find((j) => j.job_id === selectedJobId);
-      if (found) return found;
-    }
-    return filtered[0] ?? jobs[0] ?? null;
-  }, [jobs, filtered, selectedJobId]);
-
-  const fetchPreview = useCallback(
-    async (job: JobRecord, chunk: number, signal?: AbortSignal) => {
-      setPreviewLoading(true);
-      setPreviewError(null);
-      try {
-        const res = await api.jobResultChunk(job.job_id, chunk, 50, signal);
-        if (!signal?.aborted) {
-          setPreviewChunkIdx(chunk);
-          setPreviewData(res);
-        }
-      } catch (err) {
-        if (!signal?.aborted) {
-          setPreviewData(null);
-          setPreviewError(err instanceof Error ? err.message : "Failed to fetch result chunk.");
-        }
-      } finally {
-        if (!signal?.aborted) setPreviewLoading(false);
-      }
-    },
-    [],
+  const { filtered, activeJob } = useMemo(
+    () => jobHistory(jobs, stateFilter, search, selectedJobId),
+    [jobs, stateFilter, search, selectedJobId],
   );
+
+  const previewRequest = useRef<AbortController | null>(null);
+  const fetchPreview = useCallback(async (job: JobRecord, chunk: number) => {
+    previewRequest.current?.abort();
+    previewRequest.current = new AbortController();
+    const { signal } = previewRequest.current;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const res = await api.jobResultChunk(job.job_id, chunk, 50, signal);
+      if (!signal?.aborted) {
+        setPreviewChunkIdx(chunk);
+        setPreviewData(res);
+      }
+    } catch (err) {
+      if (!signal?.aborted) {
+        setPreviewData(null);
+        setPreviewError(err instanceof Error ? err.message : "Failed to fetch result chunk.");
+      }
+    } finally {
+      if (!signal?.aborted) setPreviewLoading(false);
+    }
+  }, []);
 
   // Reset preview & abort in-flight preview fetches when switching jobs or auth epoch.
   useEffect(() => {
@@ -101,10 +97,9 @@ export function JobsPage({
     setPreviewError(null);
     setPreviewChunkIdx(0);
     if (!activeJob || tab !== "results" || activeJob.state.toUpperCase() !== "SUCCEEDED") return;
-    const ctrl = new AbortController();
-    void fetchPreview(activeJob, 0, ctrl.signal);
-    return () => ctrl.abort();
-  }, [activeJob?.job_id, tab, authEpoch, fetchPreview]);
+    void fetchPreview(activeJob, 0);
+    return () => previewRequest.current?.abort();
+  }, [activeJob?.job_id, activeJob?.state, tab, authEpoch, fetchPreview]);
 
   async function handleCancel(jobId: string) {
     try {
@@ -129,87 +124,104 @@ export function JobsPage({
   return (
     <section id="page-jobs" className="nb-page-scroll">
       <div id="panel-jobs" className="nb-page-inner">
-        {/* Framed Toolbar Strip */}
-        <div className="nb-toolbar-strip">
-          <div className="nb-seg flex-wrap">
-            {JOB_STATES.map((st) => (
-              <button
-                key={st}
-                className={stateFilter === st ? "active" : ""}
-                onClick={() => setStateFilter(st)}
-              >
-                {st}
-              </button>
-            ))}
+        <div className="ops-heading">
+          <div>
+            <h2>Query history</h2>
+            <p>Select a query to inspect its SQL, results or failure details.</p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              className="nb-input w-[200px]"
-              placeholder="Filter by SQL or Job ID..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            <span className="pill">
-              {fmtNum(filtered.length)} / {fmtNum(totalCount)}
-            </span>
-            {refreshControl}
-          </div>
+          {refreshControl}
         </div>
-
-        {/* Queue Table Container */}
         <div className="nb-card">
+          <div className="nb-card-head flex-wrap">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                className="nb-input"
+                aria-label="Search loaded jobs"
+                placeholder="Search SQL or job ID"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              <select
+                className="nb-select"
+                aria-label="Job status"
+                value={stateFilter}
+                onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}
+              >
+                {JOB_STATES.map((st) => (
+                  <option key={st} value={st}>
+                    {st === "ALL" ? "All statuses" : st[0] + st.slice(1).toLowerCase()}
+                  </option>
+                ))}
+              </select>
+              {(search || stateFilter !== "ALL") && (
+                <button
+                  className="soft-btn"
+                  onClick={() => {
+                    setSearch("");
+                    setStateFilter("ALL");
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <span className="ops-note" aria-live="polite">
+              {fmtNum(filtered.length)} of {fmtNum(jobs.length)} loaded
+            </span>
+          </div>
           <div className="nb-scroll-body max-h-[300px]">
-            <table className="goose-table">
+            <table className="goose-table job-list">
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>State</th>
-                  <th>SQL</th>
-                  <th>Routing</th>
-                  <th className="num">Wall</th>
+                  <th>Query</th>
+                  <th>Status</th>
+                  <th>Submitted</th>
+                  <th className="num">Duration</th>
                   <th className="num">Rows</th>
-                  <th className="num">Scan Out / Charged</th>
-                  <th className="num">Spill</th>
                   <th className="text-right">Action</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-8 text-center" style={{ color: "var(--ink-3)" }}>
-                      No matching jobs.
+                    <td colSpan={6} className="py-8 text-center" style={{ color: "var(--ink-3)" }}>
+                      {jobs.length
+                        ? "No loaded jobs match these filters."
+                        : "No jobs yet. Run a query in SQL to see it here."}
                     </td>
                   </tr>
                 ) : (
                   filtered.map((j) => {
                     const active = ["QUEUED", "PROVISIONING", "RUNNING"].includes(j.state.toUpperCase());
-                    const charged = j.progress?.charged_scan_bytes;
-                    const spill = j.progress?.spilled_bytes ?? 0;
                     return (
                       <tr
                         key={j.job_id}
                         className={`cursor-pointer ${activeJob?.job_id === j.job_id ? "selected" : ""}`}
                         onClick={() => onSelectJob(j.job_id)}
                       >
-                        <td className="mono font-bold" style={{ color: "var(--ink)" }}>#{j.job_id}</td>
+                        <td className="job-query">
+                          <button
+                            className="block w-full text-left"
+                            aria-pressed={activeJob?.job_id === j.job_id}
+                            title={j.sql}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectJob(j.job_id);
+                            }}
+                          >
+                            <span className="mono block truncate">{j.sql}</span>
+                            <span className="ops-note block truncate">{j.job_id}</span>
+                          </button>
+                        </td>
                         <td>
                           <span className={`pill ${statePillTone(j.state)}`}>{j.state}</span>
                         </td>
-                        <td className="mono max-w-[360px] truncate" style={{ color: "var(--ink)" }}>
-                          {j.sql}
-                        </td>
-                        <td>
-                          <span className="pill">{j.routing_mode ?? "—"}</span>
+                        <td className="whitespace-nowrap">
+                          {j.submitted_at_ms != null ? new Date(j.submitted_at_ms).toLocaleString() : "—"}
                         </td>
                         <td className="mono num">{fmtMs(j.wall_ms)}</td>
                         <td className="mono num">{fmtNum(j.total_rows)}</td>
-                        <td className="mono num">
-                          {fmtBytes(j.bytes_scanned)}
-                          {charged != null ? ` / ${fmtBytes(charged)}` : ""}
-                        </td>
-                        <td className="mono num" style={{ color: spill > 0 ? "var(--warn-text)" : "var(--ink-3)" }}>
-                          {fmtBytes(spill)}
-                        </td>
                         <td className="text-right">
                           {active && (
                             <button
@@ -234,7 +246,11 @@ export function JobsPage({
           {nextCursor && onLoadMore && (
             <div
               className="flex items-center justify-between px-3.5 py-2 text-[11.5px]"
-              style={{ borderTop: "1px solid var(--border-faint)", background: "var(--surface-subtle)", color: "var(--ink-3)" }}
+              style={{
+                borderTop: "1px solid var(--border-faint)",
+                background: "var(--surface-subtle)",
+                color: "var(--ink-3)",
+              }}
             >
               <span className="mono">
                 Showing {fmtNum(jobs.length)} of {fmtNum(totalCount)} jobs
@@ -255,7 +271,7 @@ export function JobsPage({
           <div className="nb-card">
             <div className="nb-card-head flex-wrap">
               <div className="flex flex-wrap items-center gap-2.5">
-                <span className="mono text-[13.5px] font-extrabold">Job #{activeJob.job_id}</span>
+                <span className="mono break-all text-[13px] font-bold">Job #{activeJob.job_id}</span>
                 <span className={`pill ${statePillTone(activeJob.state)}`}>{activeJob.state}</span>
                 {activeJob.routing_mode && <span className="pill accent">{activeJob.routing_mode}</span>}
                 {activeJob.stage_execution_mode && (
@@ -273,32 +289,34 @@ export function JobsPage({
             </div>
 
             <div
-              className="flex h-[38px] items-center justify-between gap-3 px-4"
+              className="flex items-center px-3"
               style={{ borderBottom: "1px solid var(--border-soft)", background: "var(--bg)" }}
             >
-              <div className="flex h-full items-center gap-1">
-                <button className={`tab-btn ${tab === "lineage" ? "active" : ""}`} onClick={() => setTab("lineage")}>
-                  Summary &amp; Fragment Lineage
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  className={`tab-btn ${tab === "lineage" ? "active" : ""}`}
+                  onClick={() => setTab("lineage")}
+                >
+                  Overview
                 </button>
-                <button className={`tab-btn ${tab === "results" ? "active" : ""}`} onClick={() => setTab("results")}>
-                  Results Preview
+                <button
+                  className={`tab-btn ${tab === "results" ? "active" : ""}`}
+                  onClick={() => setTab("results")}
+                >
+                  Results
                 </button>
-                <button className={`tab-btn ${tab === "profile" ? "active" : ""}`} onClick={() => setTab("profile")}>
-                  Profile DAG
+                <button
+                  className={`tab-btn ${tab === "profile" ? "active" : ""}`}
+                  onClick={() => setTab("profile")}
+                >
+                  Profile
                 </button>
                 <button className={`tab-btn ${tab === "rbo" ? "active" : ""}`} onClick={() => setTab("rbo")}>
-                  RBO Trace
+                  Optimizer trace
                 </button>
                 <button className={`tab-btn ${tab === "plans" ? "active" : ""}`} onClick={() => setTab("plans")}>
                   Plans
                 </button>
-              </div>
-              <div className="mono hidden items-center gap-2 text-[11px] md:flex" style={{ color: "var(--ink-3)" }}>
-                <span>{fmtMs(activeJob.wall_ms)}</span>
-                <span>·</span>
-                <span>{fmtNum(activeJob.total_rows)} rows</span>
-                <span>·</span>
-                <span>Scan {fmtBytes(activeJob.bytes_scanned)}</span>
               </div>
             </div>
 
@@ -309,7 +327,11 @@ export function JobsPage({
                     <div className="flex flex-col gap-1.5">
                       <div
                         className="mono rounded px-3.5 py-2.5 text-[12px]"
-                        style={{ background: "var(--err-soft)", color: "var(--err-text)", border: "1px solid var(--err)" }}
+                        style={{
+                          background: "var(--err-soft)",
+                          color: "var(--err-text)",
+                          border: "1px solid var(--err)",
+                        }}
                       >
                         {activeJob.error}
                       </div>
@@ -322,15 +344,46 @@ export function JobsPage({
                   )}
 
                   <HighlightedSql sql={activeJob.sql} />
-
-                  <div>
-                    <div className="mb-2 text-[12.5px] font-bold">Fragment Attempts &amp; Lineage</div>
-                    <FragmentAttemptsTable job={activeJob} framed />
+                  <div className="ops-facts">
+                    {activeJob.submitted_at_ms != null && (
+                      <span>
+                        Submitted <b>{new Date(activeJob.submitted_at_ms).toLocaleString()}</b>
+                      </span>
+                    )}
+                    <span>
+                      Duration <b>{fmtMs(activeJob.wall_ms)}</b>
+                    </span>
+                    <span>
+                      Rows <b>{fmtNum(activeJob.total_rows)}</b>
+                    </span>
+                    <span>
+                      Scanned <b>{fmtBytes(activeJob.bytes_scanned)}</b>
+                    </span>
+                    {activeJob.progress?.charged_scan_bytes != null && (
+                      <span>
+                        Charged <b>{fmtBytes(activeJob.progress.charged_scan_bytes)}</b>
+                      </span>
+                    )}
+                    <span>
+                      Spilled <b>{fmtBytes(activeJob.progress?.spilled_bytes ?? 0)}</b>
+                    </span>
                   </div>
+
+                  <details>
+                    <summary className="mb-2 cursor-pointer text-[12.5px] font-bold">
+                      Fragment attempts and lineage
+                    </summary>
+                    <FragmentAttemptsTable job={activeJob} framed />
+                  </details>
                 </div>
               )}
 
-              {tab === "results" && (
+              {tab === "results" && activeJob.state.toUpperCase() !== "SUCCEEDED" && (
+                <p className="ops-note">
+                  Results are available after a query succeeds. See Overview for this job’s status.
+                </p>
+              )}
+              {tab === "results" && activeJob.state.toUpperCase() === "SUCCEEDED" && (
                 <div className="flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="mono text-[12px]" style={{ color: "var(--ink-3)" }}>
@@ -377,11 +430,7 @@ export function JobsPage({
                       <button
                         data-job-next
                         className="soft-btn soft-btn-outlined !h-7 !text-[11.5px]"
-                        disabled={
-                          previewLoading ||
-                          !previewData ||
-                          previewChunkIdx + 1 >= previewData.chunk_count
-                        }
+                        disabled={previewLoading || !previewData || previewChunkIdx + 1 >= previewData.chunk_count}
                         onClick={() => void fetchPreview(activeJob, previewChunkIdx + 1)}
                       >
                         Next chunk ›
@@ -390,7 +439,10 @@ export function JobsPage({
                   </div>
 
                   {previewError && (
-                    <div className="rounded px-3 py-2 text-[12px]" style={{ background: "var(--err-soft)", color: "var(--err-text)" }}>
+                    <div
+                      className="rounded px-3 py-2 text-[12px]"
+                      style={{ background: "var(--err-soft)", color: "var(--err-text)" }}
+                    >
                       {previewError}
                     </div>
                   )}
@@ -408,7 +460,11 @@ export function JobsPage({
                         <tbody>
                           {previewData.rows.length === 0 ? (
                             <tr>
-                              <td colSpan={Math.max(1, activeJob.schema.length)} className="py-5 text-center" style={{ color: "var(--ink-3)" }}>
+                              <td
+                                colSpan={Math.max(1, activeJob.schema.length)}
+                                className="py-5 text-center"
+                                style={{ color: "var(--ink-3)" }}
+                              >
                                 0 rows in this chunk.
                               </td>
                             </tr>
@@ -434,7 +490,10 @@ export function JobsPage({
               )}
 
               {tab === "profile" && (
-                <div className="h-[520px] overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
+                <div
+                  className="h-[520px] overflow-hidden rounded"
+                  style={{ border: "1px solid var(--border-soft)" }}
+                >
                   <ProfileDag profile={activeJob.profile} job={activeJob} />
                 </div>
               )}
