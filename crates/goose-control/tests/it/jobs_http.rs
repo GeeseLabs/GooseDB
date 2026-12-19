@@ -1790,6 +1790,66 @@ async fn replaced_coordinator_stops_state_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaced_coordinator_rejects_keyless_submission_before_dispatch() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let old = durable_plane(addr, Duration::from_secs(3600));
+    let old_http = TestHttpServer::start(old).await;
+    let new = durable_server(addr).await;
+    assert_eq!(lease(&data)["epoch"], 2);
+    let writes = data.count_puts_with_prefix("state/");
+    // A keyless submission has no persisted claim, so the lease check in create()
+    // is what stops the replaced coordinator before any query work or result write.
+    let (status, body) = call(
+        &old_http.url(),
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 42 AS n","result_mode":"spill_parquet"})),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(data.count_puts_with_prefix("state/"), writes);
+    assert!(data.keys_with_prefix("state/results/").is_empty());
+    assert!(data.keys_with_prefix("state/jobs/").is_empty());
+    old_http.stop().await;
+    new.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_lease_blocks_result_spill_and_remote_cleanup() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let old = durable_plane(addr, Duration::from_secs(3600));
+    let new = durable_server(addr).await;
+    let results = old.jobs.results_for_test();
+    let id = "job_00000000000000000000000000";
+    let object = format!("state/results/{id}.parquet");
+    // The replacement owns this object now; the lost coordinator must neither
+    // overwrite it with a spill nor delete it during publication rollback.
+    data.insert(&object, b"owned-by-replacement".to_vec());
+    let err = results
+        .writer(id, &Schema::new(Vec::new()), true)
+        .finish(results)
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::CasConflict, "{err}");
+    assert_eq!(
+        data.objects.read().unwrap()[&object],
+        b"owned-by-replacement"
+    );
+    results.discard(id);
+    assert_eq!(
+        data.objects.read().unwrap()[&object],
+        b"owned-by-replacement"
+    );
+    drop(old);
+    new.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_coordinator_notices_replacement() {
     let data = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;

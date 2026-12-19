@@ -303,6 +303,9 @@ impl ObjectStoreJobStore {
 
 impl JobStore for ObjectStoreJobStore {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        // Reject submissions before dispatch when a newer coordinator owns the
+        // state root, including keyless requests that skip the persisted claim.
+        self.lease.ensure_held()?;
         let Some(key) = &job.idempotency_key else {
             return self.hot.create(job);
         };

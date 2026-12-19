@@ -1057,6 +1057,7 @@ impl JobManager {
             held.watch(options.lease_check_interval);
             lease = Some(held);
             results.remote = Some(remote);
+            results.lease = lease.clone();
         }
         Ok(Self::with_results(
             store,
