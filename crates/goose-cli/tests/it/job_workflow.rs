@@ -989,6 +989,18 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ]));
     assert!(ws_out.contains("analytics-pool"), "{ws_out}");
 
+    std::fs::write(
+        &client_ws,
+        "[catalogs.lake]\ntype='remote'\ncompute='analytics-pool'\nread_only=false\n",
+    )
+    .unwrap();
+    let placement = checked_output(run(&[
+        "-w",
+        client_ws.to_str().unwrap(),
+        "EXPLAIN PLACEMENT CREATE TABLE lake.items AS SELECT 1 AS id",
+    ]));
+    assert!(placement.contains("analytics-pool"), "{placement}");
+
     // Join the Flock with --flock, detach with --format json, preview a bounded page,
     // verify compact job show, coordinator affinity rejection, and remote chaining via --input.
     let detached: Value = serde_json::from_str(&checked_output(run(&[

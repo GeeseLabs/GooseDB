@@ -53,6 +53,8 @@ type = "remote"
 compute = "sg"
 ```
 
+Remote catalogs default to read-only. Set `read_only = false` under `[catalogs.prod]` to forward writes. Every source and target must use the same compute connection and explicitly allow writes. The session, workspace and coordinator can still refuse them. Statements that mix local and remote data, including `COPY` between files and remote tables, are rejected.
+
 ## Use a retained job result as a table
 
 A local table URI of the form `job:<ref>` reads a remote job result from the client cache. The reference accepts a job ID, `<connection>:<job_id>`, `@last` or `@<tag>` as printed by `goose sql --detach`. A cache miss downloads the result once through the job's connection. Later sessions read the cached file without contacting the coordinator.

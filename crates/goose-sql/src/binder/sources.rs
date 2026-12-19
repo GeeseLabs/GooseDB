@@ -154,13 +154,22 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
         other => {
             read_only = false;
             match other {
-                Statement::Copy(c) => match &c.source {
-                    CopySource::Query(q) => sources.query(q),
-                    CopySource::Table(t) => sources.table(t),
-                },
-                Statement::CopyFrom(c) => sources.table(&c.name),
+                Statement::Copy(c) => {
+                    // File paths belong to the client, even when the table is remote.
+                    sources.sources.push(StatementSource::Local);
+                    match &c.source {
+                        CopySource::Query(q) => sources.query(q),
+                        CopySource::Table(t) => sources.table(t),
+                    }
+                }
+                Statement::CopyFrom(c) => {
+                    sources.sources.push(StatementSource::Local);
+                    sources.table(&c.name);
+                }
                 Statement::Create(c) => {
-                    if !c.temporary {
+                    if c.temporary {
+                        sources.sources.push(StatementSource::Local);
+                    } else {
                         sources.table(&c.table_name);
                     }
                     if let CreateSource::Query(q, _) = &c.source {

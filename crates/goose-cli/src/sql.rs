@@ -507,6 +507,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                             Some(&mut interrupt),
                         ))
                         .map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
+                    local.invalidate_catalog();
                     out.flush().map_err(repl::output_error)?;
                     cfg.mode.report_time(elapsed)?;
                     continue;
@@ -885,12 +886,10 @@ impl Connection {
                     return Ok(None);
                 }
                 if let Some(mut remote) = sql.remote(text)? {
-                    return tokio::runtime::Handle::current().block_on(remote.query_timed(
-                        text,
-                        mode,
-                        out,
-                        Some(interrupt),
-                    ));
+                    let elapsed = tokio::runtime::Handle::current()
+                        .block_on(remote.query_timed(text, mode, out, Some(interrupt)))?;
+                    sql.invalidate_catalog();
+                    return Ok(elapsed);
                 }
                 let result = sql.execute_interruptible(text, mode, interrupt)?;
                 mode.render

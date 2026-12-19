@@ -1077,6 +1077,7 @@ mod placement {
             .and_then(|n| n.split('.').next());
         let mut local = false;
         let mut compute = None;
+        let mut read_only_catalog = None;
         for source in &sources.sources {
             // Session tables shadow the default catalog. Explicit mount names
             // take precedence over namespaces of the default catalog.
@@ -1096,17 +1097,15 @@ mod placement {
                     _ => None,
                 },
             };
-            let Some(target) = catalog
-                .and_then(|c| spec.catalogs.get(c))
-                .and_then(CatalogSpec::compute)
-            else {
+            let Some((name, binding, target)) = catalog.and_then(|name| {
+                let binding = spec.catalogs.get(name)?;
+                Some((name, binding, binding.compute()?))
+            }) else {
                 local = true;
                 continue;
             };
-            if !sources.read_only {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Remote catalog bindings support read-only queries. Use an explicit remote connection for writes"
-                ));
+            if binding.is_read_only() {
+                read_only_catalog = Some(name);
             }
             if compute.replace(target).is_some_and(|other| other != target) {
                 exn::bail!(DataFrameError::invalid_sql(
@@ -1118,6 +1117,18 @@ mod placement {
             exn::bail!(DataFrameError::invalid_sql(
                 "Query mixes local and remote sources. No data was transferred. Run each part separately"
             ));
+        }
+        if !sources.read_only && compute.is_some() {
+            if ctx.is_read_only() {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "The session or workspace is read-only"
+                ));
+            }
+            if let Some(name) = read_only_catalog {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Remote catalog '{name}' is read-only. Set read_only = false on [catalogs.{name}] to allow writes"
+                )));
+            }
         }
         Ok(compute.map(|name| spec.remote_route(name)))
     }
