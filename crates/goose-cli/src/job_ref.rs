@@ -71,6 +71,15 @@ impl RecentJob {
             None => self.job_id.clone(),
         }
     }
+
+    /// Preferred affinity scope for follow-up requests: the durable state ID
+    /// survives object-store coordinator restarts; otherwise the coordinator ID.
+    pub fn affinity(&self) -> Option<&str> {
+        self.state_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.coordinator_id.as_deref().filter(|s| !s.is_empty()))
+    }
 }
 
 /// A parsed job reference before it is matched against local history.
@@ -291,10 +300,14 @@ pub fn job_function_calls(sql: &str) -> Vec<(std::ops::Range<usize>, String)> {
         .collect();
     tokens
         .windows(4)
-        .filter_map(|w| {
+        .enumerate()
+        .filter_map(|(idx, w)| {
             let [name, open, arg, close] = w else {
                 return None;
             };
+            if idx > 0 && tokens[idx - 1].text == "." {
+                return None;
+            }
             let call = name.kind == Kind::Word
                 && name.text.eq_ignore_ascii_case("job")
                 && open.text == "("

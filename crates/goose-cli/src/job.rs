@@ -65,7 +65,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         )),
         None => None,
     };
-    let coordinator = coordinator_id.or_else(|| job.as_ref()?.coordinator_id.clone());
+    let coordinator = coordinator_id.or_else(|| job.as_ref()?.affinity().map(str::to_owned));
     let id = job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
     let mut opts = SqlOptions {
         remote,
@@ -279,7 +279,7 @@ pub(crate) async fn local_result_file(
         .target()?
         .ok_or_else(|| CliError::invalid_arg("The job connection has no coordinator endpoint"))?;
     let remote = Remote::from_target(&target)?;
-    let coordinator = job.coordinator_id.clone();
+    let coordinator = job.affinity().map(str::to_owned);
     Ok(fetch_into_cache(&remote, &job, coordinator, cache).await?.0)
 }
 

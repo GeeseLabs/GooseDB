@@ -18,8 +18,12 @@ use std::sync::atomic::Ordering;
 
 use api::client::*;
 use goose_cli::test_utils as api;
+use reqwest::Method;
+use serde_json::json;
+use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
 
 #[test]
 fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
@@ -106,4 +110,158 @@ fn remote_catalog_cache_times_out_applies_backoff_and_resets() {
     let _ctx = t2.enter();
     assert_eq!(cache.snapshot().tables, ["c1.orders"]);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn state_id_affinity_survives_coordinator_restart_and_rejects_mismatch() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let submitted = r#"{"job_id":"job_1","coordinator_id":"coord-1","state_id":"state-1"}"#;
+        let restarted = r#"{"job_id":"job_2","coordinator_id":"coord-2","state_id":"state-1"}"#;
+        let cancelled = r#"{"job_id":"job_1","state":"CANCELLED","coordinator_id":"coord-2","state_id":"state-1"}"#;
+        let cases: &[(&str, Option<&str>, &str, &str, &str)] = &[
+            (
+                "POST /api/v1/jobs ",
+                None,
+                "200 OK",
+                "X-Goose-Coordinator-Id: coord-1\r\nX-Goose-State-Id: state-1\r\n",
+                submitted,
+            ),
+            (
+                "POST /api/v1/jobs ",
+                Some("state-1"),
+                "200 OK",
+                "X-Goose-Coordinator-Id: coord-2\r\nX-Goose-State-Id: state-1\r\n",
+                restarted,
+            ),
+            (
+                "DELETE /api/v1/jobs/job_1 ",
+                Some("state-1"),
+                "200 OK",
+                "X-Goose-Coordinator-Id: coord-2\r\nX-Goose-State-Id: state-1\r\n",
+                cancelled,
+            ),
+            (
+                "DELETE /api/v1/jobs/job_1 ",
+                Some("state-1"),
+                "200 OK",
+                "X-Goose-Coordinator-Id: coord-2\r\nX-Goose-State-Id: state-2\r\n",
+                cancelled,
+            ),
+            (
+                "DELETE /api/v1/jobs/job_1 ",
+                Some("coord-2"),
+                "200 OK",
+                "X-Goose-Coordinator-Id: coord-2\r\nX-Goose-State-Id: state-2\r\n",
+                cancelled,
+            ),
+            (
+                "GET /api/v1/jobs/job_1/results ",
+                Some("state-1"),
+                "409 Conflict",
+                "X-Goose-Coordinator-Id: coord-2\r\nX-Goose-State-Id: state-2\r\n",
+                "{}",
+            ),
+            (
+                "DELETE /api/v1/jobs/job_1 ",
+                Some("state-1"),
+                "200 OK",
+                "",
+                cancelled,
+            ),
+        ];
+        for (prefix, expected_header, status, extra_headers, body) in cases {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(prefix), "{line}");
+            let mut length = 0usize;
+            let mut seen_affinity = None;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if name.eq_ignore_ascii_case("x-goose-coordinator-id") {
+                        seen_affinity = Some(value.trim().to_owned());
+                    }
+                }
+            }
+            assert_eq!(seen_affinity.as_deref(), *expected_header);
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
+
+    // submit promotes state_id as the durable affinity scope on JobRef.
+    let reference = remote.submit("SELECT 1").await.unwrap();
+    assert_eq!(reference.id, "job_1");
+    assert_eq!(reference.coordinator.as_deref(), Some("state-1"));
+
+    // After coordinator restart (new X-Goose-Coordinator-Id, same X-Goose-State-Id),
+    // follow-up requests pinned to state_id succeed.
+    let pinned = reference.coordinator.as_deref();
+    let body = json!({"sql": "SELECT 2", "inputs": {"prior": "job_1"}});
+    let reply = remote
+        .call_on(Method::POST, "/api/v1/jobs", Some(&body), pinned)
+        .await
+        .unwrap();
+    assert_eq!(reply["job_id"], "job_2");
+
+    let cancelled = remote
+        .call_on(Method::DELETE, "/api/v1/jobs/job_1", None, pinned)
+        .await
+        .unwrap();
+    assert_eq!(cancelled["state"], "CANCELLED");
+
+    // When neither X-Goose-State-Id nor X-Goose-Coordinator-Id matches, reject with HTTP 409.
+    let mismatch = remote
+        .call_on(Method::DELETE, "/api/v1/jobs/job_1", None, pinned)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(mismatch.contains("Coordinator changed"), "{mismatch}");
+    assert!(mismatch.contains("state-1"), "{mismatch}");
+    assert!(mismatch.contains("state-2"), "{mismatch}");
+
+    // Matching X-Goose-Coordinator-Id still satisfies affinity even if state_id differs.
+    let by_coordinator = remote
+        .call_on(Method::DELETE, "/api/v1/jobs/job_1", None, Some("coord-2"))
+        .await
+        .unwrap();
+    assert_eq!(by_coordinator["state"], "CANCELLED");
+
+    // Result fetch error path also reports affinity mismatch when neither header matches.
+    let fetch_err = remote
+        .fetch_results(&reference, None, pinned)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(fetch_err.contains("Coordinator changed"), "{fetch_err}");
+
+    // Responses without affinity headers do not spuriously fail.
+    let no_headers = remote
+        .call_on(Method::DELETE, "/api/v1/jobs/job_1", None, pinned)
+        .await
+        .unwrap();
+    assert_eq!(no_headers["state"], "CANCELLED");
+
+    server.await.unwrap();
 }

@@ -136,6 +136,32 @@ fn history_appends_skips_unknown_lines_and_compacts() {
 }
 
 #[test]
+fn recent_job_affinity_prefers_state_id_and_skips_empty_values() {
+    let mut entry = RecentJob {
+        job_id: "job_1".into(),
+        coordinator_id: Some("coord-1".into()),
+        state_id: Some("state-1".into()),
+        ..Default::default()
+    };
+    assert_eq!(entry.affinity(), Some("state-1"));
+
+    entry.state_id = Some(String::new());
+    assert_eq!(entry.affinity(), Some("coord-1"));
+
+    entry.state_id = None;
+    assert_eq!(entry.affinity(), Some("coord-1"));
+
+    entry.coordinator_id = Some(String::new());
+    assert_eq!(entry.affinity(), None);
+
+    entry.coordinator_id = None;
+    assert_eq!(entry.affinity(), None);
+
+    entry.state_id = Some("state-2".into());
+    assert_eq!(entry.affinity(), Some("state-2"));
+}
+
+#[test]
 fn job_function_calls_ignore_strings_and_comments() {
     let sql = "SELECT * FROM job('sg:job_1') a JOIN JOB ( '@last' ) b USING (k) \
                WHERE note = 'job(''x'')' -- job('@c')\n/* job('@d') */";
@@ -146,6 +172,23 @@ fn job_function_calls_ignore_strings_and_comments() {
     assert_eq!(&sql[calls[1].0.clone()], "JOB ( '@last' )");
     assert_eq!(job_function_calls("SELECT job FROM t")[..], []);
     assert_eq!(job_function_calls("SELECT 'unterminated")[..], []);
+}
+
+#[test]
+fn job_function_calls_ignore_qualified_names() {
+    assert_eq!(
+        job_function_calls("SELECT * FROM schema.job('@last')")[..],
+        []
+    );
+    assert_eq!(
+        job_function_calls("SELECT * FROM db.schema . job('@last')")[..],
+        []
+    );
+    let sql = "SELECT * FROM schema.job('@skip') a JOIN job('@keep') b USING (k)";
+    let calls = job_function_calls(sql);
+    let refs: Vec<_> = calls.iter().map(|(_, r)| r.as_str()).collect();
+    assert_eq!(refs, ["@keep"]);
+    assert_eq!(&sql[calls[0].0.clone()], "job('@keep')");
 }
 
 #[test]
