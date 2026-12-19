@@ -39,6 +39,7 @@ Preflight reserves quota before the job starts. A concurrent conflicting change 
 By default, the coordinator keeps small results in a bounded memory cache. Choose a tier with `--job-store-tier` or `GOOSE_JOB_STORE_TIER`. The default `auto` selects the first available tier below.
 
 - `object-store` requires a remote `--state-uri`. The coordinator persists terminal job records, idempotency bindings and materialized Parquet results there. A replacement coordinator can retrieve completed jobs by ID. Job listings reflect the local cache.
+  One coordinator writes a state root at a time. Each start takes the next epoch in `<state-uri>/lease.json` with a conditional write, and the job IDs it issues carry that epoch. A coordinator that finds a newer epoch stops writing state and exits. The first read of a job that an earlier epoch left unfinished marks it `FAILED` with error code `transport`. Job records and responses carry the root's `state_id` (header `X-Goose-State-Id`), which stays the same across restarts and is accepted wherever `X-Goose-Coordinator-Id` is.
 - `scratch` requires `--scratch-dir`. Larger results spill to `results/` under that directory until eviction or restart.
 - `memory` rejects oversized results and forced Parquet spills. Use a SQL limit or request a live stream.
 
@@ -77,7 +78,7 @@ Authentication and request guards are in [Security](security.md).
 
 ## Scaling and reload
 
-Coordinators run active-active. Workers are provisioned either by hand (`manual`) or by calling out to a webhook (`webhook`). Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
+Coordinators that do not share a `--state-uri` run active-active. Workers are provisioned either by hand (`manual`) or by calling out to a webhook (`webhook`). Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
 
 The [worker plan](../guide/cluster/provisioning.md) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
 

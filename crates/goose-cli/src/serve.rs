@@ -909,6 +909,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     #[cfg(unix)]
     let reload = spawn_sighup_reloader(control.clone(), hup, guard.watch());
 
+    let jobs = control.jobs.clone();
     let http_result = tokio::select! {
         result = &mut h_http => {
             shutdown.request_shutdown();
@@ -920,6 +921,16 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
+        }
+        () = jobs.lease_lost() => {
+            // A newer coordinator owns the state root. Draining would only attempt
+            // writes that now fail, so stop serving and exit with an error.
+            eprintln!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode);
+            shutdown.request_shutdown();
+            let _ = h_http.await;
+            Ok(Err(exn::Exn::new(ControlError::cas_conflict(
+                "Coordinator lease was taken by a newer coordinator",
+            ))))
         }
         _ = wait_for_shutdown_signal() => {
             log::info!("Shutting down Goose {}...", control.mode);

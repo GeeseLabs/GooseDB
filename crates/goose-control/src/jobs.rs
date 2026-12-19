@@ -17,6 +17,7 @@
 pub mod format;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) mod format;
+mod lease;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod live;
@@ -124,6 +125,20 @@ fn encode_job_id(bits: u128) -> String {
         id.push(CROCKFORD[((bits >> (shift * 5)) & 31) as usize] as char);
     }
     id
+}
+
+fn decode_job_id(id: &str) -> Option<u128> {
+    let digits = id.strip_prefix("job_").filter(|d| d.len() == 26)?;
+    digits.bytes().try_fold(0u128, |bits, b| {
+        let digit = CROCKFORD.iter().position(|&c| c == b)?;
+        // 26 digits carry 130 bits; a value that does not fit 128 is not an ID.
+        (bits >> 123 == 0).then_some((bits << 5) | digit as u128)
+    })
+}
+
+/// Returns the lease epoch that issued `id`, or `None` for time-based IDs.
+pub(crate) fn job_epoch(id: &str) -> Option<u64> {
+    lease::epoch_of(decode_job_id(id)?)
 }
 
 pub fn is_valid_job_id(raw: &str) -> bool {
@@ -476,6 +491,10 @@ pub struct JobRecord {
     pub columns: Vec<FieldDto>,
     #[serde(default)]
     pub coordinator_id: String,
+    /// Durable state root that owns the job; references stay valid across
+    /// coordinator restarts that share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_id: Option<String>,
     #[serde(default)]
     pub result: JobResultManifestDto,
     #[serde(default)]
@@ -575,6 +594,7 @@ impl JobRecord {
             job_id: id,
             stage_execution_mode: None,
             coordinator_id: Default::default(),
+            state_id: None,
             result: Default::default(),
             progress: JobProgressDto {
                 phase: "queued".into(),
@@ -749,6 +769,9 @@ pub struct JobOptions {
     pub notebooks_dir: Option<PathBuf>,
     pub auth: Option<BearerToken>,
     pub cluster_auth: ClusterTokens,
+    /// How often an idle object-store coordinator checks that it still holds
+    /// the state-root lease.
+    pub lease_check_interval: Duration,
 }
 
 impl JobOptions {
@@ -861,6 +884,7 @@ impl Default for JobOptions {
             authenticator: None,
             insecure_no_auth: false,
             read_only: false,
+            lease_check_interval: Duration::from_secs(5),
         }
     }
 }
@@ -870,6 +894,7 @@ pub struct JobManager {
     pub store: Arc<dyn JobStore>,
     pub options: JobOptions,
     results: Results,
+    lease: Option<Arc<lease::StateLease>>,
     // Only the local store may be accessed under active.
     hot: Arc<dyn JobStore>,
     active: Mutex<HashMap<String, Active>>,
@@ -994,7 +1019,7 @@ impl JobManager {
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         );
-        Self::with_results(store, options, results)
+        Self::with_results(store, options, results, goose_io::new_run_id(), None)
     }
 
     pub fn new(store: Arc<dyn JobStore>, options: JobOptions) -> exn::Result<Self, ControlError> {
@@ -1013,6 +1038,8 @@ impl JobManager {
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         )?;
+        let coordinator_id = goose_io::new_run_id();
+        let mut lease = None;
         if tier == JobStoreTier::ObjectStore {
             let root = options
                 .state_uri
@@ -1026,26 +1053,43 @@ impl JobManager {
                 )
                 .map_err(ControlError::from_io)?,
             );
+            let held = lease::StateLease::acquire(remote.clone(), root, coordinator_id.clone())?;
+            held.watch(options.lease_check_interval);
+            lease = Some(held);
             results.remote = Some(remote);
+            results.lease = lease.clone();
         }
-        Ok(Self::with_results(store, options, results))
+        Ok(Self::with_results(
+            store,
+            options,
+            results,
+            coordinator_id,
+            lease,
+        ))
     }
 
-    fn with_results(hot: Arc<dyn JobStore>, options: JobOptions, results: Results) -> Self {
-        let coordinator_id = goose_io::new_run_id();
-        let store: Arc<dyn JobStore> = match &results.remote {
-            Some(remote) => Arc::new(store::ObjectStoreJobStore {
+    fn with_results(
+        hot: Arc<dyn JobStore>,
+        options: JobOptions,
+        results: Results,
+        coordinator_id: String,
+        lease: Option<Arc<lease::StateLease>>,
+    ) -> Self {
+        let store: Arc<dyn JobStore> = match (&results.remote, &lease) {
+            (Some(remote), Some(lease)) => Arc::new(store::ObjectStoreJobStore {
                 hot: hot.clone(),
                 remote: remote.clone(),
                 coordinator_id: coordinator_id.clone(),
+                lease: lease.clone(),
             }),
-            None => hot.clone(),
+            _ => hot.clone(),
         };
         Self {
             store,
             hot,
             options,
             results,
+            lease,
             submitted_jobs: AtomicU64::new(0),
             coordinator_id,
             active: Mutex::default(),
@@ -1122,6 +1166,12 @@ impl JobManager {
             }
             Ok((existing, None))
         };
+        // Exhausting an epoch's sequence writes the lease, so issue the ID before
+        // taking the active lock.
+        let id = match &self.lease {
+            Some(lease) => encode_job_id(u128::from(lease.next_id()?)),
+            None => control.history.next_id(),
+        };
         let mut active = self.active.lock();
         if let Some(key) = &req.idempotency_key {
             // Concurrent retries share the first submission even when it occupies the last slot.
@@ -1147,7 +1197,8 @@ impl JobManager {
                 "Invalid result_mode",
             )));
         }
-        let mut job = JobRecord::new(control.history.next_id(), req);
+        let mut job = JobRecord::new(id, req);
+        job.state_id = self.state_id().map(str::to_owned);
         job.owner_subject = control.principal.subject.clone();
         if req.result_mode.as_deref() == Some("stream_arrow") {
             job.result_uri = Some("stream://pending".into());
@@ -1440,6 +1491,27 @@ impl JobManager {
     /// Counts in-flight submissions, including requests binding before job publication.
     pub fn coordinator_id(&self) -> &str {
         &self.coordinator_id
+    }
+
+    /// Identifies the durable state root in object-store mode. It survives
+    /// coordinator restarts, unlike the coordinator ID.
+    pub fn state_id(&self) -> Option<&str> {
+        self.lease.as_deref().map(lease::StateLease::state_id)
+    }
+
+    /// Whether a client-supplied coordinator scope names this coordinator or
+    /// the state root it holds.
+    pub(crate) fn in_scope(&self, scope: &str) -> bool {
+        scope == self.coordinator_id || self.state_id() == Some(scope)
+    }
+
+    /// Resolves once a newer coordinator has taken the state root. The holder
+    /// must then exit without draining, since every further state write fails.
+    pub async fn lease_lost(&self) {
+        match &self.lease {
+            Some(lease) => lease.wait_lost().await,
+            None => std::future::pending().await,
+        }
     }
 
     pub fn active_job_count(&self) -> usize {

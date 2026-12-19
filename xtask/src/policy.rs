@@ -959,6 +959,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-control/src/http_protocol.rs", 1, 0, 0),
     ("crates/goose-control/src/http_server.rs", 3, 0, 1),
     ("crates/goose-control/src/jobs.rs", 3, 0, 2),
+    ("crates/goose-control/src/jobs/lease.rs", 1, 0, 1),
     ("crates/goose-control/src/jobs/live.rs", 2, 0, 2),
     ("crates/goose-control/src/lib.rs", 0, 0, 1),
     ("crates/goose-control/src/pool.rs", 13, 0, 1),

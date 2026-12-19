@@ -1529,8 +1529,9 @@ impl OpenDalObjectStore {
         .await
     }
 
-    /// Returns the ETag required to publish a new generation without losing another write.
-    pub(crate) async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
+    /// Returns the ETag required to publish a new generation without losing another write,
+    /// or `Ok(None)` when the object is absent.
+    pub async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
         let (op, parsed) = self
             .open_dal_target_async(key, false, || {
                 "Goose object writes require a writable object store URL".to_owned()
@@ -1602,10 +1603,7 @@ impl OpenDalObjectStore {
     }
 
     /// Reads an object paired with its consistent ETag, returning `Ok(None)` when absent.
-    pub(crate) async fn read_with_etag(
-        &self,
-        key: &str,
-    ) -> exn::Result<Option<(String, Bytes)>, IoError> {
+    pub async fn read_with_etag(&self, key: &str) -> exn::Result<Option<(String, Bytes)>, IoError> {
         for _ in 0..4 {
             let Some(etag) = self.write_etag(key).await? else {
                 return Ok(None);
@@ -1625,7 +1623,7 @@ impl OpenDalObjectStore {
 
     /// Conditionally creates an object (`If-None-Match: *`) and returns its new ETag,
     /// or `Ok(None)` when the precondition fails.
-    pub(crate) async fn write_if_not_exists_returning_etag(
+    pub async fn write_if_not_exists_returning_etag(
         &self,
         key: &str,
         data: Vec<u8>,
@@ -1680,7 +1678,7 @@ impl OpenDalObjectStore {
 
     /// Conditionally replaces an object (`If-Match: <etag>`) and returns its new ETag,
     /// or `Ok(None)` when the precondition fails or the object is missing.
-    pub(crate) async fn write_if_match_returning_etag(
+    pub async fn write_if_match_returning_etag(
         &self,
         key: &str,
         expected_etag: &str,

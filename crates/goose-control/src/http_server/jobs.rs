@@ -384,7 +384,7 @@ pub(super) async fn route(
     let wrong_coordinator = req
         .headers
         .get("x-goose-coordinator-id")
-        .is_some_and(|id| id != &control.jobs.coordinator_id);
+        .is_some_and(|scope| !control.jobs.in_scope(scope));
     if path.is_empty() {
         match req.method.as_str() {
             "POST" => {

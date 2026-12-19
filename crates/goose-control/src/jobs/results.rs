@@ -89,6 +89,7 @@ impl Drop for DiskResult {
 
 pub struct Results {
     pub(super) remote: Option<Arc<OpenDalObjectStore>>,
+    pub(super) lease: Option<Arc<super::lease::StateLease>>,
     directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
     files: Mutex<std::collections::HashMap<String, Arc<DiskResult>>>,
@@ -145,6 +146,7 @@ impl Results {
             directory_lock: None,
             files: Mutex::default(),
             remote: None,
+            lease: None,
             inline_limit: inline,
             total_limit: total,
             cache: Mutex::default(),
@@ -159,6 +161,7 @@ impl Results {
             id: id.into(),
             schema: schema.clone(),
             remote: self.remote.clone(),
+            lease: self.lease.clone(),
             directory: self.directory.clone().zip(self.directory_lock.clone()),
             inline_limit: self.inline_limit.min(self.total_limit),
             force,
@@ -205,7 +208,13 @@ impl Results {
 
     pub fn discard(&self, id: &str) {
         self.files.lock().remove(id);
-        if let Some(store) = self.remote.clone() {
+        // A discarded result written before this coordinator lost the state
+        // lease now belongs to the replacement; do not delete its object.
+        let still_held = self
+            .lease
+            .as_deref()
+            .is_none_or(|lease| lease.ensure_held().is_ok());
+        if still_held && let Some(store) = self.remote.clone() {
             let uri = result_uri(&store, id);
             let _ = goose_io::run_io(async move { store.delete_object(&uri).await });
         }
@@ -738,6 +747,7 @@ pub struct ResultWriter {
     id: String,
     schema: Schema,
     remote: Option<Arc<OpenDalObjectStore>>,
+    lease: Option<Arc<super::lease::StateLease>>,
     directory: Option<(PathBuf, Arc<File>)>,
     inline_limit: usize,
     force: bool,
@@ -775,6 +785,11 @@ impl ResultWriter {
     fn start_spill(&mut self) -> exn::Result<(), ControlError> {
         if !super::is_valid_job_id(&self.id) {
             exn::bail!(ControlError::invalid_sql("Invalid job ID"));
+        }
+        if self.remote.is_some()
+            && let Some(lease) = &self.lease
+        {
+            lease.ensure_held()?;
         }
         if self.directory.is_none() && self.remote.is_none() {
             self.inline.clear();
@@ -870,6 +885,9 @@ impl ResultWriter {
                 let uri = file.path.to_string_lossy().into_owned();
                 results.files.lock().insert(self.id, Arc::new(file));
                 return Ok(Some(uri));
+            }
+            if let Some(lease) = &self.lease {
+                lease.ensure_held()?;
             }
             spill.parquet.finish().map_err(ControlError::from_io)?;
             uri = Some(result_uri(
