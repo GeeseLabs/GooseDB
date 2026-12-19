@@ -790,3 +790,27 @@ remove=true
     );
     assert!(loaded.spec.profiles.is_empty());
 }
+
+#[test]
+fn remote_catalog_writes_require_explicit_opt_in() {
+    let config = r#"version: 1
+defaults: {read_only: true}
+catalogs:
+  prod: {type: remote, compute: sg}
+profiles:
+  writer:
+    catalogs:
+      prod: {type: remote, compute: sg, read_only: false}
+"#;
+    let spec = parse(config);
+    assert!(spec.catalogs["prod"].is_read_only());
+    let writer = spec.resolve_profile(Some("writer")).unwrap();
+    writer.validate(TrustedHost).unwrap();
+    assert!(!writer.catalogs["prod"].is_read_only());
+    assert!(writer.catalogs["prod"].write_roles().is_empty());
+    assert_eq!(
+        writer.remote_route("sg").workspace.defaults.read_only,
+        Some(true)
+    );
+    assert!(parse_str(&config.replace("read_only: false", "writable: true"), Yaml).is_err());
+}

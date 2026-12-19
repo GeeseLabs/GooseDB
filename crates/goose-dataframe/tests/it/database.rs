@@ -498,12 +498,12 @@ read_only=false"#,
         ),
         (
             "COPY (SELECT * FROM prod.orders) TO 'out.parquet'",
-            "read-only",
+            "mixes local",
         ),
         ("INSERT INTO prod.orders SELECT 1", "read-only"),
         (
             "CREATE TEMP TABLE tmp AS SELECT * FROM prod.orders",
-            "read-only",
+            "mixes local",
         ),
     ] {
         let err = session.remote_route(sql).unwrap_err();
@@ -1001,4 +1001,74 @@ fn explicit_directory_mount_survives_restricted_workspace_updates() {
         [vec![ScalarValue::Int64(7)]]
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn remote_placement_requires_one_writable_compute_for_the_entire_statement() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    let bindings = r#"
+[catalogs.prod]
+type="remote"
+compute="sg"
+read_only=false
+[catalogs.events]
+type="remote"
+compute="sg"
+read_only=false
+[catalogs.locked]
+type="remote"
+compute="sg"
+[catalogs.archive]
+type="remote"
+compute="uk"
+read_only=false
+"#;
+    session.apply_workspace_text(bindings).unwrap();
+    for sql in [
+        "CREATE TABLE prod.t AS SELECT 1 AS id",
+        "CREATE OR REPLACE TABLE prod.t AS SELECT * FROM events.src",
+        "INSERT INTO prod.t SELECT * FROM events.src",
+        "DROP TABLE prod.t",
+        "OPTIMIZE TABLE prod.t",
+        "SELECT * FROM locked.src",
+    ] {
+        let route = session.remote_route(sql).unwrap().unwrap();
+        assert_eq!(route.compute, "sg", "{sql}");
+        assert_eq!(route.workspace.defaults.read_only, None);
+    }
+    for (sql, reason) in [
+        ("DROP TABLE locked.t", "locked"),
+        ("INSERT INTO prod.t SELECT * FROM locked.src", "locked"),
+        (
+            "CREATE TABLE prod.t AS SELECT * FROM archive.src",
+            "multiple compute",
+        ),
+        (
+            "INSERT INTO prod.t SELECT * FROM sample.tpch.region",
+            "mixes local",
+        ),
+        ("COPY prod.t TO 'out.parquet'", "mixes local"),
+        ("COPY prod.t FROM 'in.parquet'", "mixes local"),
+        ("CREATE TEMP TABLE t AS SELECT * FROM prod.t", "mixes local"),
+    ] {
+        let err = session.remote_route(sql).unwrap_err();
+        assert!(err.message.contains(reason), "{sql}: {err}");
+    }
+    assert!(
+        session
+            .remote_route("CREATE TEMP TABLE t AS SELECT 1 AS i")
+            .unwrap()
+            .is_none()
+    );
+    session
+        .apply_workspace_text(&format!("[defaults]\nread_only=true\n{bindings}"))
+        .unwrap();
+    assert!(
+        session
+            .remote_route("DROP TABLE prod.t")
+            .unwrap_err()
+            .message
+            .contains("read-only")
+    );
 }

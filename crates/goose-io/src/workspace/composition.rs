@@ -200,7 +200,7 @@ fn validate_section_patches(
                     "read_only",
                     "limits",
                 ],
-                Some("remote") => &["type", "compute"],
+                Some("remote") => &["type", "compute", "read_only"],
                 Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
                     &["type", "uri", "auth", "read_only", "limits"]
                 }

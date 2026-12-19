@@ -322,6 +322,8 @@ pub enum CatalogSpec {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
         compute: String,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
     },
     Plugin {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +345,18 @@ pub enum CatalogSpec {
 }
 
 impl CatalogSpec {
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::IcebergRest { read_only, .. }
+            | Self::Iceberg { read_only, .. }
+            | Self::IcebergS3 { read_only, .. }
+            | Self::Directory { read_only, .. }
+            | Self::Plugin { read_only, .. }
+            | Self::Remote { read_only, .. } => *read_only,
+            Self::Sample { .. } => true,
+        }
+    }
+
     pub fn compute(&self) -> Option<&str> {
         match self {
             Self::Remote { compute, .. } => Some(compute.as_str()),
