@@ -199,7 +199,7 @@ class LocalFlockTest(unittest.TestCase):
             if "exceeds local capacity" in str(error):
                 self.skipTest(str(error))
             raise
-        with Flock("sized", threads=1, memory_limit="512MiB", max_workers=1, provider=provider) as pool:
+        with Flock("sized", threads=1, memory_limit="512MiB", min_workers=1, max_workers=1, provider=provider) as pool:
             with patch("subprocess.Popen", wraps=subprocess.Popen) as launched:
                 with pygoose.connect(flock=pool) as db:
                     job = db.submit("SELECT sum(x) FROM range(0, 2000000) t(x)")
@@ -213,6 +213,9 @@ class LocalFlockTest(unittest.TestCase):
                     self.assertEqual(args[args.index("--memory-limit") + 1], "512MiB")
             with pygoose.connect(flock="sized") as another:
                 self.assertEqual(another.describe().coordinator_id, job.reference["coordinator_id"])
+                deadline = time.monotonic() + 10
+                while another.describe().workers != 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
                 self.assertEqual(another.describe().workers, 1)
 
     def test_named_and_catalog_routes_share_one_read_only_coordinator(self):
