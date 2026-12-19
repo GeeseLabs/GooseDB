@@ -53,6 +53,8 @@ type = "remote"
 compute = "sg"
 ```
 
+远端目录默认只读。在 `[catalogs.prod]` 下设 `read_only = false` 可转发写语句。每个源和目标都必须使用同一个计算连接并显式允许写入；会话、工作区和 Coordinator 仍可拒绝。混用本地与远端数据的语句（包括 `COPY` 在文件与远端表之间）会被拒绝。
+
 ## 把保留的作业结果作为表
 
 本地表的 URI 写成 `job:<ref>` 时，从客户端缓存读取远程作业结果。引用可以是作业 ID、`<connection>:<job_id>`、`@last` 或 `@<tag>`，与 `goose sql --detach` 的输出一致。缓存未命中时通过该作业的连接下载一次，之后的会话直接读取缓存文件，不再访问 Coordinator。
