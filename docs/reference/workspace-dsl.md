@@ -2,7 +2,7 @@
 
 Local SQL discovers a single Goosefile in the working directory. Use Goosefile.toml, Goosefile.yaml, Goosefile.yml, Goosefile.json or an extensionless Goosefile. Select a file with `-w FILE` or disable discovery with `--no-workspace`. Remote SQL and the coordinator require explicit configuration.
 
-The optional version is the integer 1. A URI ending in .goose identifies a single-file database. A local directory uses the directory catalog. Specify the type for other catalogs, including Iceberg warehouses. Storage catalogs default to read-only.
+The optional version is the integer 1. A URI ending in .goose identifies a columnar working-set file: a single local file that opens read-only by default and does not provide concurrent multi-process write transactions. A local directory uses the directory catalog. Specify the type for other catalogs, including Iceberg warehouses. Storage catalogs default to read-only.
 
 ```toml
 [defaults]
@@ -51,6 +51,15 @@ Configure the connection separately on the client. This catalog routes reads fro
 [catalogs.prod]
 type = "remote"
 compute = "sg"
+```
+
+## Use a retained job result as a table
+
+A local table URI of the form `job:<ref>` reads a remote job result from the client cache. The reference accepts a job ID, `<connection>:<job_id>`, `@last` or `@<tag>` as printed by `goose sql --detach`. A cache miss downloads the result once through the job's connection. Later sessions read the cached file without contacting the coordinator.
+
+```toml
+[tables.summary]
+uri = "job:@nightly"
 ```
 
 ## Inspect field origins and read access

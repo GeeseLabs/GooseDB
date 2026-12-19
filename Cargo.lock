@@ -1431,6 +1431,7 @@ dependencies = [
  "goose-exec",
  "goose-io",
  "goose-ir",
+ "goose-parser",
  "goose-sample",
  "goose-vector",
  "libc",

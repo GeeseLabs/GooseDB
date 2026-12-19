@@ -47,6 +47,7 @@ goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-parser = { workspace = true }
 goose-sample = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }

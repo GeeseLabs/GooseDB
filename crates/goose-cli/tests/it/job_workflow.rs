@@ -1309,3 +1309,163 @@ dataset="market""#,
         200
     );
 }
+
+#[tokio::test]
+async fn job_references_route_follow_up_queries_and_cache_results_locally() {
+    let home = CliFixture::new();
+    let (server, endpoint) = start_server(command(&home.0), &[]);
+    let config = home.0.join("client.toml");
+    std::fs::write(
+        &config,
+        format!("[connection.sg]\nendpoint = \"{endpoint}\"\n"),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let run = |args: &[&str]| {
+        checked_output(
+            command(&home.0)
+                .current_dir(&home.0)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let printed = run(&[
+        "sql",
+        "--config",
+        config,
+        "--connection",
+        "sg",
+        "--detach",
+        "--tag",
+        "answer",
+        "SELECT 42 AS n",
+    ]);
+    let reference = printed.trim();
+    let id = reference.strip_prefix("sg:").expect(reference);
+    assert!(id.starts_with("job_"));
+    let history = std::fs::read_to_string(home.0.join(".cache/goose/recent_jobs.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["job_id"], id);
+    assert_eq!(entry["compute"], "sg");
+    assert_eq!(entry["tag"], "answer");
+    assert!(!history.contains("SELECT"));
+
+    // The reference carries the connection, so no --connection is needed.
+    let wait: Value =
+        serde_json::from_str(&run(&["job", "--config", config, "wait", reference])).unwrap();
+    assert_eq!(wait["state"], "SUCCEEDED");
+    assert_eq!(
+        run(&[
+            "job", "--config", config, "--tag", "answer", "result", "--format", "jsonl"
+        ])
+        .trim(),
+        r#"{"n":42}"#
+    );
+    assert_eq!(
+        run(&[
+            "job",
+            "--config",
+            config,
+            "sql",
+            "@last",
+            "SELECT n + 1 AS m FROM prior",
+            "--format",
+            "jsonl"
+        ])
+        .trim(),
+        r#"{"m":43}"#
+    );
+    assert_eq!(
+        run(&[
+            "sql",
+            "--config",
+            config,
+            "--connection",
+            "sg",
+            "--input",
+            "prior=@answer",
+            "--format",
+            "jsonl",
+            "SELECT n * 2 AS d FROM prior",
+        ])
+        .trim(),
+        r#"{"d":84}"#
+    );
+
+    // A reference to another connection is rejected rather than silently rerouted.
+    let output = command(&home.0)
+        .args([
+            "job",
+            "--config",
+            config,
+            "--endpoint",
+            &endpoint,
+            "show",
+            "@answer",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("connection 'sg'"));
+
+    let fetched: Value =
+        serde_json::from_str(&run(&["job", "--config", config, "fetch", "@answer"])).unwrap();
+    assert_eq!(fetched["cached"], false);
+    let path = std::path::PathBuf::from(fetched["path"].as_str().unwrap());
+    assert!(path.starts_with(home.0.join(".cache/goose/jobs")));
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("{id}.goose")
+    );
+    let again: Value =
+        serde_json::from_str(&run(&["job", "--config", config, "fetch", reference])).unwrap();
+    assert_eq!(again["cached"], true);
+
+    // Cached results stay queryable locally after the coordinator is gone.
+    drop(server);
+    std::fs::write(
+        home.0.join("Goosefile.toml"),
+        "[tables.answer]\nuri = \"job:@answer\"\n",
+    )
+    .unwrap();
+    let local = |args: &[&str]| {
+        let mut full = vec!["sql", "--config", config, "--format", "jsonl"];
+        full.extend_from_slice(args);
+        run(&full).trim().to_owned()
+    };
+    assert_eq!(
+        local(&["--no-workspace", "-c", "SELECT n FROM job('@answer')"]),
+        r#"{"n":42}"#
+    );
+    assert_eq!(
+        local(&[
+            "--no-workspace",
+            "--input",
+            &format!("a={reference}"),
+            "-c",
+            "SELECT n FROM a"
+        ]),
+        r#"{"n":42}"#
+    );
+    assert_eq!(
+        local(&[
+            "-w",
+            "Goosefile.toml",
+            "-c",
+            "SELECT n + 0 AS n FROM answer"
+        ]),
+        r#"{"n":42}"#
+    );
+    let output = command(&home.0)
+        .args([
+            "sql",
+            "--no-workspace",
+            "-c",
+            "SELECT * FROM job('@missing')",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tagged 'missing'"));
+}

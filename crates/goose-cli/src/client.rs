@@ -102,6 +102,7 @@ impl RemoteCatalogCache {
 }
 
 const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
+const STATE_HEADER: &str = "X-Goose-State-Id";
 
 pub struct JobRef {
     pub id: String,
@@ -121,10 +122,23 @@ fn check_affinity(
     response: &reqwest::Response,
     coordinator: Option<&str>,
 ) -> exn::Result<(), CliError> {
-    if let Some(expected) = coordinator
-        && let Some(actual) = response.headers().get(COORDINATOR_HEADER)
-        && actual != expected
+    let Some(expected) = coordinator else {
+        return Ok(());
+    };
+    let active_state = response
+        .headers()
+        .get(STATE_HEADER)
+        .filter(|v| !v.is_empty());
+    let active_coordinator = response
+        .headers()
+        .get(COORDINATOR_HEADER)
+        .filter(|v| !v.is_empty());
+    if active_state.is_some_and(|actual| actual == expected)
+        || active_coordinator.is_some_and(|actual| actual == expected)
     {
+        return Ok(());
+    }
+    if let Some(actual) = active_state.or(active_coordinator) {
         let active = actual.to_str().unwrap_or("<non-utf8>");
         exn::bail!(CliError::transport(format!(
             "HTTP 409: Coordinator changed while accessing a job (expected '{expected}', active '{active}'). Re-run the query on the active coordinator or check 'goose flock status'."
@@ -434,6 +448,23 @@ impl Remote {
         inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
+        self.submit_detached(sql, inputs, coordinator_id)
+            .await
+            .map(|(mut reference, state)| {
+                if let Some(state) = state {
+                    reference.coordinator = Some(state);
+                }
+                reference
+            })
+    }
+
+    /// Submits without waiting and also returns the durable state ID when the server reports one.
+    pub(crate) async fn submit_detached(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, String>,
+        coordinator_id: Option<&str>,
+    ) -> exn::Result<(JobRef, Option<String>), CliError> {
         let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
         if !inputs.is_empty() {
             body["inputs"] = json!(inputs);
@@ -441,7 +472,7 @@ impl Remote {
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
             .await?;
-        Ok(JobRef {
+        let reference = JobRef {
             id: record["job_id"]
                 .as_str()
                 .filter(|id| goose_control::jobs::is_valid_job_id(id))
@@ -451,7 +482,45 @@ impl Remote {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-        })
+        };
+        let state = record["state_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok((reference, state))
+    }
+
+    /// Waits for a job and reads its whole retained result, refusing streams over `max_bytes`.
+    pub(crate) async fn download(
+        &self,
+        reference: &JobRef,
+        max_bytes: u64,
+    ) -> exn::Result<(Value, goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
+        let record = self.wait(reference, false).await?;
+        let coordinator = reference
+            .coordinator
+            .as_deref()
+            .or_else(|| record["state_id"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| record["coordinator_id"].as_str().filter(|s| !s.is_empty()));
+        let mut response = self.fetch_results(reference, None, coordinator).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| CliError::transport(e.without_url().to_string()))?
+        {
+            if body.len() as u64 + chunk.len() as u64 > max_bytes {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Job result exceeds the local cache budget of {max_bytes} bytes. Aggregate or add LIMIT on the coordinator, or raise --cache-disk."
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // The body is already bounded by the cache budget; decode it in place.
+        let (schema, batches) =
+            goose_io::arrow_ipc::decode_batches_from_arrow_ipc(io::Cursor::new(body))
+                .map_err(CliError::from_io)?;
+        Ok((record, schema, batches))
     }
 
     pub(crate) async fn query_timed_with_inputs(
@@ -637,12 +706,17 @@ impl Remote {
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
-        let mut job: goose_control::JobRecord =
-            serde_json::from_value(self.wait(reference, settings.editor.color).await?)
-                .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
+        let waited = self.wait(reference, settings.editor.color).await?;
+        let waited_state = waited["state_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut job: goose_control::JobRecord = serde_json::from_value(waited)
+            .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
         let coordinator = reference
             .coordinator
             .as_deref()
+            .or(waited_state.as_deref())
             .or_else(|| (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str()));
         let mut response = self.fetch_results(reference, page, coordinator).await?;
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.

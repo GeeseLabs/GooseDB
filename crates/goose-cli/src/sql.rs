@@ -99,6 +99,14 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let target = settings.target()?;
+    if let Some(tag) = &args.tag {
+        crate::job_ref::tag_name(tag)?;
+        if tag == crate::job_ref::LAST {
+            exn::bail!(CliError::invalid_arg(
+                "The tag 'last' is reserved for the most recent job"
+            ));
+        }
+    }
     let remote_inputs = args.detach || target.is_some();
     let parsed_inputs = parse_inputs(&args.inputs, remote_inputs)?;
     let coordinator_id = args.coordinator_id.clone();
@@ -144,24 +152,40 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 )
             })?
         };
-        let reference = remote
-            .submit_with_inputs(
+        let (reference, state_id) = remote
+            .submit_detached(
                 &sql[range.clone()],
                 &parsed_inputs,
                 coordinator_id.as_deref(),
             )
             .await
             .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
-        if args.options.format == Some(crate::cli::OutputFormat::Json) {
-            return crate::output::stdout_line(format_args!(
-                "{}",
-                serde_json::json!({
-                    "job_id": reference.id,
-                    "coordinator_id": reference.coordinator,
-                })
-            ));
+        let recent = crate::job_ref::RecentJob {
+            job_id: reference.id.clone(),
+            compute: settings.connection.clone(),
+            tag: args.tag.clone(),
+            coordinator_id: reference.coordinator.clone(),
+            state_id: state_id.clone(),
+            submitted_at_ms: 0,
+        };
+        if let Err(e) = crate::job_ref::record(&crate::job_ref::recent_jobs_path(), recent.clone())
+        {
+            crate::output::stderr_line(format_args!(
+                "warning: cannot record the job in local history: {e}"
+            ))?;
         }
-        return crate::output::stdout_line(format_args!("{}", reference.id));
+        if args.options.format == Some(crate::cli::OutputFormat::Json) {
+            let mut payload = serde_json::json!({
+                "job_id": reference.id,
+                "coordinator_id": reference.coordinator,
+                "ref": recent.reference(),
+            });
+            if let Some(state_id) = state_id {
+                payload["state_id"] = state_id.into();
+            }
+            return crate::output::stdout_line(format_args!("{payload}"));
+        }
+        return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
@@ -273,7 +297,22 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
 
     let mut spec =
         workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?;
+    let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
+    let files = &args.options.remote.files;
+    let mut parsed_inputs = parsed_inputs;
+    for input in parsed_inputs.values_mut() {
+        if crate::job_ref::JobSpec::is_reference_syntax(input)
+            && !std::path::Path::new(input).is_file()
+        {
+            let path = crate::job::local_result_file(input, files, &job_cache).await?;
+            *input = path.to_string_lossy().into_owned();
+        }
+    }
     crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
+    crate::job::bind_job_tables(&mut spec, files, &job_cache).await?;
+    if let Some(sql) = script.take() {
+        script = Some(crate::job::bind_job_functions(sql, files, &job_cache).await?);
+    }
     run_local_sql(LocalSqlConfig {
         compute: settings.compute,
         warehouse: settings.warehouse,
@@ -304,13 +343,15 @@ fn parse_inputs(
                 "Expected --input ALIAS=FILE_OR_ID with an SQL identifier"
             ));
         }
-        if remote && !goose_control::jobs::is_valid_job_id(id_str) {
+        let id_str = if remote && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
+            crate::job_ref::lookup(id_str)?.job_id
+        } else {
+            id_str.to_owned()
+        };
+        if remote && !goose_control::jobs::is_valid_job_id(&id_str) {
             exn::bail!(CliError::invalid_arg("Invalid --input job ID"));
         }
-        if map
-            .insert(alias.to_ascii_lowercase(), id_str.to_owned())
-            .is_some()
-        {
+        if map.insert(alias.to_ascii_lowercase(), id_str).is_some() {
             exn::bail!(CliError::invalid_arg(format!(
                 "Duplicate --input alias '{alias}'"
             )));

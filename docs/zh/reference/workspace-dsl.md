@@ -2,7 +2,7 @@
 
 本地 SQL 会自动发现当前目录中唯一的 `Goosefile.toml`、`Goosefile.yaml`、`Goosefile.yml`、`Goosefile.json` 或无扩展名的 `Goosefile`。用 `-w FILE` 指定文件，用 `--no-workspace` 禁用自动发现。远程连接和服务端需要显式配置。
 
-版本号可省略。显式指定时只接受整数 1。以 .goose 结尾的 URI 推断为单文件数据库，本地目录推断为 directory。其他类型请写明 type。目录和数据库默认只读。
+版本号可省略。显式指定时只接受整数 1。以 .goose 结尾的 URI 推断为列存工作集文件（单个本地文件，默认只读，不提供多进程并发写事务），本地目录推断为 directory。其他类型请写明 type。目录和数据库默认只读。
 
 ```toml
 [defaults]
@@ -51,6 +51,15 @@ goose workspace schema
 [catalogs.prod]
 type = "remote"
 compute = "sg"
+```
+
+## 把保留的作业结果作为表
+
+本地表的 URI 写成 `job:<ref>` 时，从客户端缓存读取远程作业结果。引用可以是作业 ID、`<connection>:<job_id>`、`@last` 或 `@<tag>`，与 `goose sql --detach` 的输出一致。缓存未命中时通过该作业的连接下载一次，之后的会话直接读取缓存文件，不再访问 Coordinator。
+
+```toml
+[tables.summary]
+uri = "job:@nightly"
 ```
 
 ## 检查字段来源和读取权限
